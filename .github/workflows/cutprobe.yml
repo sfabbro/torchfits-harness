@@ -5,14 +5,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm]
+        os: [ubuntu-24.04]
+        rep: [1, 2, 3, 4, 5]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: {python-version: "3.13"}
       - run: |
-          lscpu | grep -E 'Model name'
+          lscpu | grep -E 'Model name'; python3 -c "import time,os;t=time.perf_counter();[os.close(os.open('/etc/hostname',os.O_RDONLY)) for _ in range(100000)];print('open_close_us',(time.perf_counter()-t)*10)"
           python -m venv v && . v/bin/activate
           pip install -q --index-url https://download.pytorch.org/whl/cpu torch
           pip install -q numpy fitsio astropy
@@ -21,7 +22,7 @@ jobs:
           SP=$(python -c "import torchfits, os; print(os.path.dirname(torchfits.__file__))")
           cp "$SP/data/datasets.py" old_datasets.py; cp "$SP/data/remote.py" old_remote.py
           export TORCHFITS_ALLOW_PRIVATE_HOSTS=1 OMP_NUM_THREADS=2
-          for pass in 1 2 3; do
+          for pass in 1 2; do
             cp old_datasets.py "$SP/data/datasets.py"; cp old_remote.py "$SP/data/remote.py"
             echo "== old pass $pass"; python wl/wl.py "$RUNNER_TEMP/wl" 2>&1 | grep -E "us/item|overhead|Error"
             cp new/datasets.py "$SP/data/datasets.py"; cp new/remote.py "$SP/data/remote.py"
