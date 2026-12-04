@@ -1,0 +1,17 @@
+name: cutprobe
+on: push
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+        rep: [1, 2, 3]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          uname -a; nproc; lscpu | grep -E 'Model name|Vendor|^CPU\(s\)|Thread|Socket|NUMA node\(s\)'; getconf PAGESIZE
+          cat /sys/kernel/mm/transparent_hugepage/enabled || true
+          cc -O2 -o cutprobe cutprobe.c
+          for pass in 1 2; do echo "== pass $pass"; ./cutprobe 40; done
