@@ -1,17 +1,29 @@
 name: cutprobe
 on: push
 jobs:
-  probe:
+  loader:
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm]
-        rep: [1, 2, 3]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.13"}
       - run: |
-          uname -a; nproc; lscpu | grep -E 'Model name|Vendor|^CPU\(s\)|Thread|Socket|NUMA node\(s\)'; getconf PAGESIZE
-          cat /sys/kernel/mm/transparent_hugepage/enabled || true
-          cc -O2 -o cutprobe cutprobe.c
-          for pass in 1 2; do echo "== pass $pass"; ./cutprobe 40; done
+          lscpu | grep -E 'Model name'
+          python -m venv v && . v/bin/activate
+          pip install -q --index-url https://download.pytorch.org/whl/cpu torch
+          pip install -q numpy fitsio astropy
+          pip install -q --no-deps wl/torchfits-*_$(uname -m).whl
+          python -c "import torchfits; print(torchfits.__version__, torchfits.__file__)"
+          SP=$(python -c "import torchfits, os; print(os.path.dirname(torchfits.__file__))")
+          cp "$SP/data/datasets.py" old_datasets.py; cp "$SP/data/remote.py" old_remote.py
+          export TORCHFITS_ALLOW_PRIVATE_HOSTS=1 OMP_NUM_THREADS=2
+          for pass in 1 2 3; do
+            cp old_datasets.py "$SP/data/datasets.py"; cp old_remote.py "$SP/data/remote.py"
+            echo "== old pass $pass"; python wl/wl.py "$RUNNER_TEMP/wl" 2>&1 | grep -E "us/item|overhead|Error"
+            cp new/datasets.py "$SP/data/datasets.py"; cp new/remote.py "$SP/data/remote.py"
+            echo "== new pass $pass"; python wl/wl.py "$RUNNER_TEMP/wl" 2>&1 | grep -E "us/item|overhead|Error"
+          done
