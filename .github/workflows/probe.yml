@@ -1,0 +1,22 @@
+name: probe
+on: push
+jobs:
+  readconv:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-24.04, rep: 1}
+          - {os: ubuntu-24.04, rep: 2}
+          - {os: ubuntu-24.04, rep: 3}
+          - {os: ubuntu-24.04-arm, rep: 1}
+          - {os: ubuntu-24.04-arm, rep: 2}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          lscpu | grep -E 'Model name|^CPU\(s\)'
+          cat /sys/kernel/mm/transparent_hugepage/enabled || true
+          g++ -O3 -std=c++17 -pthread bench.cpp -o bench
+          ./bench "$RUNNER_TEMP/img.bin" 40
+          echo "== pass 2"; ./bench "$RUNNER_TEMP/img.bin" 40
