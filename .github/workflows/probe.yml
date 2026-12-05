@@ -1,0 +1,35 @@
+name: probe
+on: push
+jobs:
+  loader:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-24.04, rep: 1}
+          - {os: ubuntu-24.04, rep: 2}
+          - {os: ubuntu-24.04, rep: 3}
+          - {os: ubuntu-24.04-arm, rep: 1}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.13"}
+      - run: |
+          lscpu | grep -E 'Model name'
+          python -m venv v && . v/bin/activate
+          pip install -q --index-url https://download.pytorch.org/whl/cpu torch
+          pip install -q numpy fitsio astropy
+          pip install -q --no-deps wl/torchfits-*_$(uname -m).whl
+          python -c "import torchfits; print(torchfits.__version__, torchfits.__file__)"
+          SP=$(python -c "import torchfits, os; print(os.path.dirname(torchfits.__file__))")
+          mkdir old old/data
+          cp "$SP/data/datasets.py" "$SP/data/remote.py" old/data/; cp "$SP/_cache_store.py" old/
+          export TORCHFITS_ALLOW_PRIVATE_HOSTS=1 OMP_NUM_THREADS=2
+          for pass in 1 2; do
+            for v in old new; do
+              cp $v/data/datasets.py $v/data/remote.py "$SP/data/"; cp $v/_cache_store.py "$SP/"
+              echo "== $v pass $pass"; python wl/wl.py "$RUNNER_TEMP/wl" 2>&1 | grep -E "us/item|overhead|Error"
+            done
+          done
+          echo "== read staged / cache / fresh"; python wl/fresh.py "$RUNNER_TEMP/wl"

@@ -1,0 +1,2188 @@
+"""Map/iterable Datasets for IMAGE tensors, images, cubes, and spectra."""
+
+from __future__ import annotations
+
+import contextlib
+import glob as _glob
+import os
+import random
+import shutil
+import tempfile
+import threading
+from collections import Counter
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Iterator, Sequence, TypeVar
+
+import torch
+from torch.utils.data import Dataset, IterableDataset
+
+from .._fits_structure import BINARY_TABLE_XTENSIONS
+from .remote import (
+    cleanup_downloaded_file,
+    ephemeral_scratch_dir,
+    is_remote_url,
+    PrefetchScope,
+    prefetch_urls,
+    prefetch_window,
+    resolve_local_path,
+    retire_prefetches,
+)
+
+HduRef = int | str
+HduSpec = HduRef | Sequence[HduRef]
+
+
+def _resolve_rank_and_world_size(
+    rank: int | None = None, world_size: int | None = None
+) -> tuple[int, int]:
+    """Resolve distributed rank and world size across explicit inputs, env vars, and torch.distributed."""
+    if rank is not None and world_size is not None:
+        return _checked_rank_and_world_size(int(rank), int(world_size))
+
+    r = rank
+    w = world_size
+
+    # 1. Standard distributed cluster env vars (torchrun / DeepSpeed / FSDP / SLURM)
+    if r is None:
+        for env_var in ("RANK", "SLURM_PROCID", "LOCAL_RANK"):
+            val = os.environ.get(env_var)
+            if val is not None and val.isdigit():
+                r = int(val)
+                break
+    if w is None:
+        for env_var in ("WORLD_SIZE", "SLURM_NTASKS", "SLURM_NPROCS"):
+            val = os.environ.get(env_var)
+            if val is not None and val.isdigit():
+                w = int(val)
+                break
+
+    # 2. torch.distributed if initialized
+    if (
+        (r is None or w is None)
+        and torch.distributed.is_available()
+        and torch.distributed.is_initialized()
+    ):
+        if r is None:
+            r = torch.distributed.get_rank()
+        if w is None:
+            w = torch.distributed.get_world_size()
+
+    return _checked_rank_and_world_size(
+        0 if r is None else int(r), 1 if w is None else int(w)
+    )
+
+
+def _checked_rank_and_world_size(rank: int, world_size: int) -> tuple[int, int]:
+    """Validate a resolved ``(rank, world_size)`` pair.
+
+    Sharding partitions rows exactly only when ``0 <= rank < world_size``;
+    silently clamping out-of-range ranks duplicates another rank's rows.
+    """
+    if not 0 <= rank < world_size:
+        raise ValueError(
+            f"rank must satisfy 0 <= rank < world_size; "
+            f"got rank={rank}, world_size={world_size}"
+        )
+    return rank, world_size
+
+
+def _shard_sequence(seq: list[Any], rank: int, world_size: int) -> list[Any]:
+    """Partition a sequence across distributed ranks."""
+    if world_size <= 1 or not seq:
+        return seq
+    return seq[rank::world_size]
+
+
+# The WorkerInfo of the DataLoader worker this process last shared its CPUs
+# for: one check per worker process, then an identity test per item.
+_SHARED_FOR: Any = None
+
+
+def _share_cpus_in_worker() -> None:
+    """In a DataLoader worker, cap torchfits' native threads at this worker's
+    share of the CPUs (at least one), unless ``TORCHFITS_NUM_THREADS`` is set.
+
+    PyTorch runs each worker with one intra-op thread: the workers are the
+    parallelism. torchfits' own pool would otherwise decode with every CPU
+    the process may use in each worker, N workers running N times that many
+    threads (four workers on a 4-CPU runner read RICE frames 1.1x slower than
+    1.3.3, which decoded them on one thread).
+    """
+    global _SHARED_FOR
+    info = torch.utils.data.get_worker_info()
+    if info is None or info is _SHARED_FOR:
+        return
+    _SHARED_FOR = info
+    if os.environ.get("TORCHFITS_NUM_THREADS"):
+        return
+    from torchfits import _core
+
+    _core.set_thread_limit(max(1, _core.usable_cpus() // max(1, info.num_workers)))
+
+
+def _worker_shard(
+    seq: list[Any], rank: int, world_size: int, seed: int
+) -> tuple[list[Any], list[int], int]:
+    """Shard ``seq`` by rank, then by DataLoader worker.
+
+    Returns ``(sharded, indices, worker_seed)`` where ``indices`` is this
+    worker's contiguous slice of ``sharded`` (leftover rows go to the
+    first workers) and ``worker_seed`` is ``seed + worker_id``.
+    """
+    sharded = _shard_sequence(seq, rank, world_size)
+    worker_info = torch.utils.data.get_worker_info()
+    if worker_info is None:
+        return sharded, list(range(len(sharded))), seed
+    total = len(sharded)
+    num_workers = worker_info.num_workers
+    worker_id = worker_info.id
+    per_worker = total // num_workers
+    remainder = total % num_workers
+    start = worker_id * per_worker + min(worker_id, remainder)
+    size = per_worker + (1 if worker_id < remainder else 0)
+    return sharded, list(range(start, start + size)), seed + worker_id
+
+
+def _shard_work_plan(
+    seq: list[Any],
+    rank: int | None,
+    world_size: int | None,
+    seed: int,
+    shuffle: bool,
+) -> tuple[list[Any], list[int], int, int, int]:
+    """Rank + DataLoader-worker shard of *seq* with this worker's yield order.
+
+    Returns ``(sharded, indices, worker_seed, rank, world_size)``: *indices*
+    is this worker's contiguous slice of *sharded* (leftover rows go to the
+    first workers), permuted when *shuffle*, and ``worker_seed`` is
+    ``seed + worker_id`` so shuffles are deterministic per worker and epoch.
+    """
+    rank, world_size = _resolve_rank_and_world_size(rank, world_size)
+    sharded, indices, worker_seed = _worker_shard(seq, rank, world_size, seed)
+    if shuffle:
+        g = torch.Generator()
+        g.manual_seed(worker_seed)
+        perm = torch.randperm(len(indices), generator=g).tolist()
+        indices = [indices[i] for i in perm]
+    return sharded, indices, worker_seed, rank, world_size
+
+
+class _EpochSeed:
+    """A shuffle/cutout seed that advances once per epoch but stays reproducible.
+
+    Every iterable dataset used to seed its randomness from ``seed +
+    worker_id`` alone, which is a constant for the life of the dataset. The
+    measured consequence was that ``shuffle=True`` returned the *identical*
+    order on every epoch forever, and ``FitsStagedCutoutIterableDataset``
+    extracted byte-identical cutout coordinates each epoch — so "shuffle" and
+    "resample the mosaic" did nothing after the first pass.
+
+    ``torch.initial_seed()`` alone is not a substitute. Measured on this
+    checkout, over three epochs of a ``DataLoader``:
+
+    ==========================  ====================================
+    configuration               ``initial_seed()`` varies per epoch?
+    ==========================  ====================================
+    ``num_workers=0``            no -- it *is* the global seed
+    ``num_workers>0``, fresh     yes (DataLoader re-seeds each epoch)
+    ``num_workers>0``, persistent  no -- seeded once at worker start
+    ==========================  ====================================
+
+    So the seed mixes two sources that fail in different places: a
+    process-local counter, which advances in the main process and in a
+    persistent worker, and ``initial_seed()``, which advances in a freshly
+    forked worker. Two datasets built with the same ``seed`` in the same
+    process still replay the same sequence of epochs, so a run remains
+    reproducible.
+    """
+
+    __slots__ = ("_base", "_epoch")
+
+    def __init__(self, base: int) -> None:
+        self._base = int(base)
+        self._epoch = 0
+
+    def next(self) -> int:
+        """Return this epoch's seed and advance the counter."""
+        self._epoch += 1
+        mixed = (self._base * 1_000_003 + self._epoch) ^ (
+            torch.initial_seed() & 0x7FFFFFFF
+        )
+        return mixed & 0x7FFFFFFF
+
+
+def _buffered_shuffle(
+    iterator: Iterator[Any], buffer_size: int = 1000, seed: int = 0
+) -> Iterator[Any]:
+    """Reservoir streaming shuffle buffer with O(buffer_size) memory.
+
+    This is a reservoir shuffle, not a uniform permutation: an item's chance
+    of landing in a given output slot rises with its position in the stream
+    (measured over 20,000 seeds, N=8, buffer=3: the last input item ended up
+    in the final slot 33.6% of the time, the first 4.4%). That is the
+    standard streaming trade-off, identical to ``tf.data.Dataset.shuffle``
+    and WebDataset, and is why the buffer size is the shuffle window.
+    """
+    if buffer_size <= 1:
+        yield from iterator
+        return
+
+    rng = random.Random(seed)
+    buffer: list[Any] = []
+
+    for item in iterator:
+        if len(buffer) < buffer_size:
+            buffer.append(item)
+        else:
+            idx = rng.randint(0, len(buffer) - 1)
+            yield buffer[idx]
+            buffer[idx] = item
+
+    rng.shuffle(buffer)
+    yield from buffer
+
+
+class _EpochStream:
+    """``__iter__`` shared by the iterable datasets.
+
+    Each ``__iter__`` is one epoch boundary: it draws the epoch seed (see
+    :class:`_EpochSeed`) that every stochastic stream in ``_generate`` reads
+    from ``self._epoch``, so one pass is internally consistent, then applies
+    the optional reservoir shuffle buffer to the stream.
+    """
+
+    shuffle_buffer_size: int | None
+    _epoch_seed: _EpochSeed
+    _epoch: int
+
+    def _generate(self) -> Iterator[Any]:
+        raise NotImplementedError
+
+    def __iter__(self) -> Iterator[Any]:
+        _share_cpus_in_worker()
+        self._epoch = self._epoch_seed.next()
+        stream = self._generate()
+        if self.shuffle_buffer_size is not None and self.shuffle_buffer_size > 1:
+            stream = _buffered_shuffle(
+                stream, buffer_size=self.shuffle_buffer_size, seed=self._epoch
+            )
+        return stream
+
+
+def _resolve_paths(paths: str | list[str]) -> list[str]:
+    if isinstance(paths, str):
+        if is_remote_url(paths):
+            return [paths]
+        paths = sorted(_glob.glob(paths)) or [paths]
+    resolved = list(paths)
+    if not resolved:
+        # Both siblings already refuse an empty selection: ``_as_hdu_list``
+        # raises "hdu sequence must be non-empty" and ``from_bands`` raises
+        # "no image bands found". Accepting one here built a dataset with zero
+        # files, and whether that was noticed then depended on a flag the
+        # caller happened to pass: torch's ``RandomSampler`` rejects
+        # ``num_samples == 0``, so ``make_loader(..., shuffle=True)`` failed
+        # loudly -- but ``SequentialSampler`` does not check, so
+        # ``shuffle=False`` built a loader that yielded zero batches and no
+        # error at all. A str never reaches here: a non-matching glob falls
+        # back to the literal pattern above, so it fails at read time with a
+        # real path in the message.
+        raise ValueError("paths must be non-empty; got an empty list")
+    return resolved
+
+
+def _as_hdu_list(hdu: HduSpec) -> list[HduRef]:
+    if isinstance(hdu, (int, str)):
+        return [hdu]
+    out = list(hdu)
+    if not out:
+        raise ValueError("hdu sequence must be non-empty")
+    return out
+
+
+def _arm_name(hdu: HduRef) -> str:
+    return str(hdu)
+
+
+def _resolve_spectral_selection(
+    slice_index: int | None, spectral_slice: tuple[int, int] | None
+) -> tuple[int | None, tuple[int, int] | None]:
+    """Validate the two mutually exclusive leading-axis selectors.
+
+    Both cube peers used to carry a byte-identical copy of this logic, and both
+    copies validated ``spectral_slice`` (``0 <= start < stop``) while leaving
+    ``slice_index`` entirely unchecked. ``Tensor.select`` wraps a negative
+    index, so ``slice_index=-1`` silently returned the **last** channel of the
+    cube -- no error, wrong answer -- where ``spectral_slice=(-1, 2)``, six
+    lines away in the same constructor, refused with a ``ValueError``. One
+    helper, so the two peers cannot drift apart again.
+
+    Deliberately *not* checked here: whether a non-negative index is within
+    range. That needs the cube's depth, i.e. a header read, so it belongs at
+    access -- and it already lands there as ``IndexError``, which is this
+    class's existing convention for a bad index (``ds[99]`` raises
+    ``IndexError`` too). Raising ``ValueError`` for one and not the other
+    would be a new asymmetry rather than a fix.
+    """
+    if slice_index is not None and spectral_slice is not None:
+        raise ValueError("pass slice_index= or spectral_slice=, not both")
+    if slice_index is not None and slice_index < 0:
+        raise ValueError(
+            f"slice_index must be >= 0; got {slice_index!r}. A negative index "
+            "would silently select a channel from the far end of the cube "
+            "(spectral_slice refuses a negative start for the same reason)."
+        )
+    window: tuple[int, int] | None = None
+    if spectral_slice is not None:
+        start, stop = int(spectral_slice[0]), int(spectral_slice[1])
+        if start < 0 or stop <= start:
+            raise ValueError(
+                "spectral_slice must be (start, stop) with 0 <= start < stop"
+            )
+        window = (start, stop)
+    return slice_index, window
+
+
+def _local_read_path(
+    path: str,
+    *,
+    prefetch_ahead: Sequence[str] | None = None,
+    cache_dir: Path | None = None,
+    scope: PrefetchScope | None = None,
+) -> str:
+    if prefetch_ahead:
+        prefetch_urls(prefetch_ahead, cache_dir=cache_dir, scope=scope)
+    return resolve_local_path(path, cache_dir=cache_dir)
+
+
+def _item_read_path(dataset: Any, idx: int) -> str:
+    """Local path of map-style item *idx*, prefetching the next remote files.
+
+    Whether *this* item is remote is checked on every call (a prefix test),
+    so an entry edited in place (``ds.files[i] = "vos:..."``) is still
+    downloaded instead of reaching CFITSIO as a raw URL. Only the look-ahead
+    prefetch for a local item is skipped when every file was local, an
+    answer cached per file list (identity and length): a stale answer can
+    only cost a missed prefetch, never a wrong read.
+    """
+    files = dataset.files
+    path = files[idx]
+    if not is_remote_url(path):
+        cached = dataset.__dict__.get("_all_local_files")
+        if cached is None or cached[0] is not files or cached[1] != len(files):
+            cached = (files, len(files), not any(is_remote_url(f) for f in files))
+            dataset.__dict__["_all_local_files"] = cached
+        if cached[2]:
+            return path  # type: ignore[no-any-return]
+    # Sequential reads (the common DataLoader order) only add the files that
+    # entered the look-ahead window since the previous item, instead of
+    # re-checking the whole window on every item.
+    end = idx + 1 + prefetch_window()
+    start = idx + 1
+    mark = dataset.__dict__.get("_prefetch_mark")
+    if mark is not None and mark[0] is files and mark[1] == idx - 1:
+        start = max(start, min(mark[2], end))
+    dataset.__dict__["_prefetch_mark"] = (files, idx, max(start, end))
+    return _local_read_path(
+        path,
+        prefetch_ahead=files[start:end],
+        cache_dir=dataset.cache_dir,
+    )
+
+
+_R = TypeVar("_R")
+
+
+def _read_item(dataset: Any, idx: int, load: Callable[[str], _R]) -> _R:
+    """``load(local path of item idx)``, resolving a remote item once more if
+    its cached copy vanished in between (evicted or removed by another
+    process): warm epochs trust entries this process verified without a
+    ``stat`` per item (see ``_cache_store.quietly_verified``)."""
+    path = _item_read_path(dataset, idx)
+    try:
+        return load(path)
+    except FileNotFoundError:
+        source = dataset.files[idx]
+        if path == source or not is_remote_url(source):
+            raise
+        _store_forget(path)
+        dataset.__dict__.pop("_prefetch_mark", None)  # prefetch the window again
+        return load(_item_read_path(dataset, idx))
+
+
+def _label_tensor(value: Any) -> torch.Tensor:
+    """``torch.tensor(value, dtype=torch.long)``, at half the cost for an int.
+
+    ``torch.scalar_tensor`` builds the same 0-d int64 tensor (exact over the
+    whole int64 range) without ``torch.tensor``'s type inference; any other
+    label type keeps the general constructor and its conversion rules.
+    """
+    if type(value) is int:
+        return torch.scalar_tensor(value, dtype=torch.long)
+    return torch.tensor(value, dtype=torch.long)
+
+
+def _store_forget(path: str) -> None:
+    from torchfits._cache_store import forget_verified
+
+    forget_verified(path)
+
+
+def _read_image(
+    path: str,
+    hdu: HduRef,
+    *,
+    device: str,
+    mmap: bool | str,
+) -> torch.Tensor:
+    from torchfits import read
+
+    tensor = read(path, hdu=hdu, mode="image", device=device, mmap=mmap)
+    if not isinstance(tensor, torch.Tensor):
+        raise TypeError(
+            f"expected IMAGE tensor from {path} hdu={hdu!r}, got {type(tensor)}"
+        )
+    return tensor
+
+
+def _read_images(
+    path: str,
+    hdus: Sequence[HduRef],
+    *,
+    device: str,
+    mmap: bool | str,
+) -> list[torch.Tensor]:
+    """IMAGE tensors of several HDUs of one file, read with one call.
+
+    A multi-HDU read opens the file once, and repeated reads of the same HDU
+    list replay one native multi-HDU read (see ``torchfits.read``).
+    """
+    if len(hdus) == 1:
+        return [_read_image(path, hdus[0], device=device, mmap=mmap)]
+    from torchfits import read
+
+    tensors = read(path, hdu=list(hdus), mode="image", device=device, mmap=mmap)
+    for hdu, tensor in zip(hdus, tensors):
+        if not isinstance(tensor, torch.Tensor):
+            raise TypeError(
+                f"expected IMAGE tensor from {path} hdu={hdu!r}, got {type(tensor)}"
+            )
+    return list(tensors)
+
+
+def _read_decoded_images(
+    entry: str,
+    hdus: Sequence[HduRef],
+    *,
+    layout: str,
+    device: str,
+    mmap: bool | str,
+    fallback: Callable[[], str],
+) -> list[torch.Tensor]:
+    """IMAGE tensors of *hdus* from a decoded cache entry.
+
+    ``blocks``: each array maps the entry's pages (zero copy, no decode or
+    byte swap); for a CUDA *device* it is read straight into pinned memory
+    and copied with ``non_blocking=True``. ``fits``: a plain read of the
+    uncompressed copy. An HDU the entry does not hold (a table, a name it
+    cannot resolve) reads every HDU from the source instead; an entry that
+    fails its checks is dropped (the next use derives it again) and the
+    source is read.
+    """
+    from torchfits import _decoded
+    from torchfits._sources.base import IntegrityError
+
+    from .._errors import HDUNotFoundError
+
+    if layout == "fits":
+        try:
+            return _read_images(entry, hdus, device=device, mmap=mmap)
+        except HDUNotFoundError:
+            raise  # the request's own error (the entry holds every HDU)
+        except (OSError, RuntimeError, ValueError) as exc:
+            _decoded.drop_corrupt(Path(entry), exc)
+            return _read_images(fallback(), hdus, device=device, mmap=mmap)
+    dev = torch.device(device)
+    pinned = dev.type == "cuda" and torch.cuda.is_available()
+    tensors: list[torch.Tensor] = []
+    try:
+        for hdu in hdus:
+            tensor = _decoded.read_blocks(entry, hdu, pin_memory=pinned)
+            if tensor is None:
+                break  # not stored (a table, a name it cannot resolve)
+            tensors.append(tensor)
+    except HDUNotFoundError:
+        raise
+    except (IntegrityError, ValueError, FileNotFoundError) as exc:
+        _decoded.drop_corrupt(Path(entry), exc)
+        tensors = []
+    if len(tensors) < len(hdus):
+        # The source answers (and raises the request's own errors) outside
+        # the entry's damage check: a missing HDU is not a damaged entry.
+        return _read_images(fallback(), hdus, device=device, mmap=mmap)
+    if dev.type == "cpu":
+        return tensors
+    from .._io_engine.device import to_device
+
+    return [to_device(t, str(device), non_blocking=pinned) for t in tensors]
+
+
+def _decoded_entry(
+    item: str,
+    layout: str,
+    *,
+    cache_dir: Path | None,
+    fetch: Callable[[str], str],
+) -> str | None:
+    """The decoded cache entry for dataset item *item*, deriving it if needed.
+
+    ``None`` when no entry can be derived (the source cannot be decoded into
+    this layout): the caller reads the source as usual, so a decoded layout
+    is never less available than the plain read.
+    """
+    from torchfits import _decoded
+    from torchfits._sources import redact_uri
+
+    try:
+        return str(_decoded.resolve(item, layout, cache_dir=cache_dir, fetch=fetch))
+    except (FileNotFoundError, PermissionError):
+        raise
+    except Exception as exc:
+        _decoded._log.warning(
+            "cannot derive the %r cache layout of %s (%s); reading the source",
+            layout,
+            redact_uri(item),
+            exc,
+        )
+        return None
+
+
+def _decoded_item(
+    dataset: Any, item: str, fetch: Callable[[str], str]
+) -> tuple[str, str] | None:
+    """``(entry, layout)`` of dataset *item*'s decoded cache entry when the
+    dataset has a ``cache_layout``, else ``None`` (read the source itself).
+
+    *fetch* resolves the raw source (``fetch(item)``), and is only called when
+    the entry has to be derived; every image dataset reads through here.
+    """
+    layout = dataset.__dict__.get("cache_layout")
+    if layout is None:
+        return None
+    entry = _decoded_entry(item, layout, cache_dir=dataset.cache_dir, fetch=fetch)
+    return None if entry is None else (entry, layout)
+
+
+def _stack_flux(
+    tensors: list[torch.Tensor],
+    hdus: Sequence[Any] | None = None,
+    path: str | None = None,
+) -> torch.Tensor:
+    if len(tensors) == 1:
+        return tensors[0]
+    shapes = {tuple(t.shape) for t in tensors}
+    if len(shapes) != 1:
+        where = ""
+        if path is not None:
+            per_hdu = ", ".join(
+                f"{hdu!r}: {tuple(t.shape)}" for hdu, t in zip(hdus or (), tensors)
+            )
+            where = f" in {path} ({per_hdu})"
+        raise ValueError(
+            f"multi-HDU flux channels require identical shapes; got "
+            f"{sorted(shapes)}{where}"
+        )
+    return torch.stack(tensors, dim=0)
+
+
+def _pack_payload(
+    flux: torch.Tensor,
+    ivar: torch.Tensor | None,
+    mask: torch.Tensor | None,
+) -> torch.Tensor | dict[str, torch.Tensor]:
+    if ivar is None and mask is None:
+        return flux
+    out: dict[str, torch.Tensor] = {"flux": flux}
+    if ivar is not None:
+        out["ivar"] = ivar
+    if mask is not None:
+        out["mask"] = mask
+    return out
+
+
+def _label_hdu(hdus: list[HduRef]) -> int:
+    """The HDU a ``label_key`` should be read from: the dataset's own first HDU.
+
+    ``FitsTensorDataset`` has always passed its ``hdu`` here; the spectrum
+    datasets did not, so ``label_key=`` silently read the *primary* header no
+    matter which extension held the spectrum. On a table spectrum at
+    ``hdu=1`` whose label lives in the table's own header that produced a bare
+    ``KeyError``, and when the primary happened to carry the key it produced
+    the primary's value with no complaint. Falls back to 0 for a named HDU,
+    where there is no index to hand ``read_keys``.
+    """
+    return hdus[0] if hdus and isinstance(hdus[0], int) else 0
+
+
+def _check_return_label(
+    return_label: bool | None, labels: Any, label_key: str | None = None
+) -> bool:
+    """Resolve ``return_label=`` for the datasets that always paired a label.
+
+    ``None`` keeps the historical ``(payload, label)`` item (label 0 when none
+    is configured); ``False`` returns the payload alone, which contradicts
+    asking for labels.
+    """
+    if return_label is None:
+        return True
+    if not isinstance(return_label, bool):
+        raise TypeError("return_label must be a bool or None")
+    if not return_label and (labels is not None or label_key is not None):
+        raise ValueError("return_label=False cannot be combined with labels/label_key")
+    return return_label
+
+
+def _resolve_file_labels(
+    files: list[str],
+    *,
+    label_key: str | None,
+    labels: Sequence[int] | None,
+    hdu: HduRef = 0,
+    cache_dir: Path | None = None,
+) -> list[int] | None:
+    """Per-file integer labels from an explicit list or a primary-header key.
+
+    Remote paths are resolved through the download cache first, exactly like
+    the data reads: CFITSIO cannot open vos paths at all, and an HTTP URL
+    would otherwise be fetched once here and once at read time.
+
+    Returns ``None`` when neither is supplied, which keeps the legacy
+    label-free payload return for spectra.
+    """
+    if labels is not None:
+        if len(labels) != len(files):
+            raise ValueError(
+                f"labels length {len(labels)} != files length {len(files)}"
+            )
+        return [int(v) for v in labels]
+    if label_key is None:
+        return None
+    from torchfits import read_keys
+
+    return [
+        int(
+            read_keys(
+                _local_read_path(path, cache_dir=cache_dir), [label_key], hdu=hdu
+            )[label_key]
+        )
+        for path in files
+    ]
+
+
+# Zeropoint header keys, most specific first. FITS files name the same
+# quantity differently across surveys / instruments.
+_ZEROPOINT_KEYS = (
+    "PHOTZEROPOINT",
+    "PHOTZP",
+    "ZP",
+    "MAGZERO",
+    "MAGZP",
+    "ABMAGZERO",
+    "ZEROPOINT",
+)
+_IVAR_SUFFIXES = ("_IVAR", "IVAR")
+_MASK_SUFFIXES = ("_MASK", "_DQ", "MASK", "DQ")
+_DQ_SUFFIXES = ("_DQ", "DQ")
+_WAVELENGTH_SUFFIXES = ("_WAVELENGTH", "_WAVE", "WAVELENGTH", "WAVE")
+_BITPIX_DTYPES = {
+    8: "uint8",
+    16: "int16",
+    32: "int32",
+    64: "int64",
+    -32: "float32",
+    -64: "float64",
+}
+
+
+@dataclass(frozen=True)
+class BandInfo:
+    """One image extension found by :func:`discover_bands`.
+
+    ``zeropoint`` follows the ``mag = -2.5 log10(counts) + ZP`` convention so
+    that ``flux_scale()`` converts stored counts to physical flux.
+    """
+
+    index: int
+    name: str
+    shape: tuple[int, ...]
+    dtype: str
+    role: str = "flux"  # "flux" | "ivar" | "mask" | "wavelength"
+    bitpix: int | None = None
+    zeropoint: float | None = None
+    photflam: float | None = None
+    photplam: float | None = None
+    exptime: float | None = None
+
+    def flux_scale(self, *, exptime_normalized: bool = True) -> float | None:
+        """Factor turning counts into flux: ``10**(-0.4 * ZP)``.
+
+        Returns ``None`` when the header declares no zeropoint. With
+        ``exptime_normalized=False`` the stored counts are exposure totals
+        rather than per-second values, so the factor is divided by ``EXPTIME``
+        to make the result per-second; a missing or non-positive ``EXPTIME``
+        cannot be divided out and raises :class:`ValueError` instead of
+        silently returning a non-per-second factor.
+        """
+        if self.zeropoint is None:
+            return None
+        scale = float(10.0 ** (-0.4 * float(self.zeropoint)))
+        if not exptime_normalized:
+            if self.exptime is None or self.exptime <= 0:
+                raise ValueError(
+                    f"exptime_normalized=False needs a positive EXPTIME; "
+                    f"band {self.name!r} has EXPTIME={self.exptime!r}"
+                )
+            scale /= float(self.exptime)
+        return scale
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "index": self.index,
+            "name": self.name,
+            "shape": self.shape,
+            "dtype": self.dtype,
+            "role": self.role,
+            "bitpix": self.bitpix,
+            "zeropoint": self.zeropoint,
+            "photflam": self.photflam,
+            "photplam": self.photplam,
+            "exptime": self.exptime,
+        }
+
+
+def _band_role(name: str) -> str:
+    """Classify an image extension by its companion-style name suffix."""
+    upper = name.upper()
+    for suffixes, role in (
+        (_IVAR_SUFFIXES, "ivar"),
+        (_MASK_SUFFIXES, "mask"),
+        (_WAVELENGTH_SUFFIXES, "wavelength"),
+    ):
+        if any(upper.endswith(suffix) for suffix in suffixes):
+            return role
+    return "flux"
+
+
+def discover_bands(
+    path: str | Path,
+    *,
+    extra_keys: Sequence[str] = (),
+) -> list[BandInfo]:
+    """List the 2D+ image extensions of *path* with photometric metadata.
+
+    Lets a multi-band dataset be built from names (``"G"``, ``"R"``, ``"Z"``)
+    instead of hand-written HDU indices, and exposes the zeropoints so counts
+    can be turned into physical flux with :meth:`BandInfo.flux_scale`.
+
+    Parameters
+    ----------
+    path :
+        Local path or remote URL for a FITS file.
+    extra_keys :
+        Additional header keywords to surface. Currently used only to pick a
+        per-band ``FILTER``/``BAND`` label when ``EXTNAME`` is missing.
+
+    Returns
+    -------
+    list[BandInfo]
+        Image extensions in file order; table HDUs and 1D extensions are
+        skipped.
+    """
+    import torchfits
+
+    resolved = resolve_local_path(str(path))
+    n_hdus = int(torchfits.read_num_hdus(resolved))
+    label_keys = ("FILTER", "BAND", *extra_keys)
+    bands: list[BandInfo] = []
+    for index in range(n_hdus):
+        try:
+            bitpix, shape = torchfits.read_shape(resolved, index)
+        except RuntimeError:
+            # Table HDUs are not image extensions and are skipped by design;
+            # surface every other failure instead of silently dropping a
+            # band from the listing (which would build datasets with fewer
+            # channels than the file has).
+            header = torchfits.read_header(resolved, index)
+            xtension = str(header.get("XTENSION") or "").upper()
+            is_table = xtension == "TABLE" or xtension in BINARY_TABLE_XTENSIONS
+            if is_table and not header.get("ZIMAGE"):
+                continue
+            raise
+        if len(shape) < 2:
+            continue
+        header = torchfits.read_header(resolved, index)
+        extname = header.get("EXTNAME")
+        name = str(extname).strip() if extname else f"HDU{index}"
+        if not extname:
+            for key in label_keys:
+                value = header.get(key)
+                if value:
+                    name = str(value).strip()
+                    break
+        zeropoint = None
+        for key in _ZEROPOINT_KEYS:
+            value = header.get(key)
+            if value is not None:
+                try:
+                    zeropoint = float(value)
+                except (TypeError, ValueError):
+                    continue
+                break
+
+        def _float(key: str) -> float | None:
+            value = header.get(key)
+            try:
+                return None if value is None else float(value)
+            except (TypeError, ValueError):
+                return None
+
+        bands.append(
+            BandInfo(
+                index=index,
+                name=name,
+                shape=tuple(int(s) for s in shape),
+                dtype=_BITPIX_DTYPES.get(int(bitpix), f"BITPIX{int(bitpix)}"),
+                role=_band_role(name),
+                bitpix=int(bitpix),
+                zeropoint=zeropoint,
+                photflam=_float("PHOTFLAM"),
+                photplam=_float("PHOTPLAM"),
+                exptime=_float("EXPTIME"),
+            )
+        )
+    return bands
+
+
+def _slice_leading(
+    payload: Any, *, index: int | None, window: tuple[int, int] | None, axis: int = 0
+) -> Any:
+    """Index and/or window the spectral axis of a cube payload.
+
+    ``axis`` locates the spectral axis of each tensor: 0 for a single cube
+    HDU, 1 when several cube HDUs were stacked on a leading channel axis.
+    """
+    if index is None and window is None:
+        return payload
+
+    def _apply(tensor: torch.Tensor) -> torch.Tensor:
+        if index is not None:
+            tensor = tensor.select(axis, index)
+        if window is not None:
+            tensor = tensor[(slice(None),) * axis + (slice(window[0], window[1]),)]
+        return tensor
+
+    if isinstance(payload, dict):
+        return {
+            key: _apply(value) if torch.is_tensor(value) else value
+            for key, value in payload.items()
+        }
+    return _apply(payload)
+
+
+def _pick_hdu(hdus: list[HduRef], index: int) -> HduRef:
+    """Companion HDUs may be a single shared extension or one per arm."""
+    return hdus[index] if len(hdus) > 1 else hdus[0]
+
+
+def _as_validity_mask(
+    tensor: torch.Tensor, *, is_dq: bool, bad_bits: Any
+) -> torch.Tensor:
+    """Boolean ``True`` = valid. Integer DQ bitfields go through ``mask_from_dq``."""
+    if not is_dq:
+        return tensor.to(torch.bool)
+    from torchfits.transforms import mask_from_dq
+
+    return mask_from_dq(tensor, bad_bits=bad_bits)
+
+
+def _check_companion_shape(
+    flux: torch.Tensor,
+    companion: torch.Tensor,
+    kind: str,
+    hdus: list[Any],
+    path: str | None = None,
+) -> None:
+    """Reject a companion that is not pixel-aligned with *flux*.
+
+    ``_stack_flux`` already refuses flux channels of differing shapes, so a
+    mask that is one row shorter than the image is the one shape error that
+    used to get through -- and it does not fail loudly, it *broadcasts*: a
+    ``(3, 4)`` flux with a ``(1, 4)`` mask silently applies the mask to all
+    three rows. Name both shapes and both HDUs instead.
+    """
+    if (
+        companion.shape == flux.shape
+        or companion.shape == flux.shape[-companion.ndim :]
+    ):
+        return
+    where = "" if path is None else f" of {path}"
+    raise ValueError(
+        f"{kind} companion {hdus}{where} has shape {tuple(companion.shape)} but the "
+        f"flux has {tuple(flux.shape)}; a companion must be pixel-aligned with its flux "
+        f"image (the same shape, or the same shape without a leading channel axis)"
+    )
+
+
+def _load_image_payload(
+    path: str,
+    *,
+    hdus: list[Any],
+    ivar_hdus: list[Any] | None,
+    mask_hdus: list[Any] | None,
+    device: str,
+    mmap: bool | str,
+    add_channel_dim: bool,
+    transform: Callable[..., Any] | None,
+    mask_is_dq: bool = False,
+    bad_bits: Any = None,
+    layout: str | None = None,
+    fallback: Callable[[], str] | None = None,
+) -> torch.Tensor | dict[str, torch.Tensor]:
+    if (
+        ivar_hdus is None
+        and mask_hdus is None
+        and len(hdus) == 1
+        and (layout is None or fallback is None)
+    ):
+        # One flux HDU, no companions (the common image dataset): the same
+        # tensor the general path below builds, without its bookkeeping.
+        flux = _read_image(path, hdus[0], device=device, mmap=mmap)
+        if add_channel_dim and flux.ndim == 2:
+            flux = flux.unsqueeze(0)
+        return flux if transform is None else transform(flux)
+    wanted = [*hdus, *(ivar_hdus or ()), *(mask_hdus or ())]
+    if layout is not None and fallback is not None:
+        tensors = _read_decoded_images(
+            path, wanted, layout=layout, device=device, mmap=mmap, fallback=fallback
+        )
+    else:
+        tensors = _read_images(path, wanted, device=device, mmap=mmap)
+    n_flux, n_ivar = len(hdus), len(ivar_hdus or ())
+    flux = _stack_flux(tensors[:n_flux], hdus, path)
+    if add_channel_dim and flux.ndim == 2:
+        flux = flux.unsqueeze(0)
+    ivar = (
+        None
+        if ivar_hdus is None
+        else _stack_flux(tensors[n_flux : n_flux + n_ivar], ivar_hdus, path)
+    )
+    mask = (
+        None
+        if mask_hdus is None
+        else _stack_flux(tensors[n_flux + n_ivar :], mask_hdus, path)
+    )
+    if ivar is not None:
+        _check_companion_shape(flux, ivar, "ivar", ivar_hdus or [], path)
+    if mask is not None:
+        _check_companion_shape(flux, mask, "mask", mask_hdus or [], path)
+    if add_channel_dim:
+        # A single companion HDU has no channel axis, so give it the same one
+        # the flux got.  Without this ``payload["mask"][0]`` on a one-band
+        # image silently means "row 0" instead of "channel 0".
+        if ivar is not None and ivar.ndim == 2:
+            ivar = ivar.unsqueeze(0)
+        if mask is not None and mask.ndim == 2:
+            mask = mask.unsqueeze(0)
+    if mask is not None:
+        # A companion ``*_MASK``/``*_DQ`` extension is delivered as a boolean
+        # *validity* mask (``True`` = valid) — the one convention every
+        # transform and statistic in torchfits shares.  Raw DQ bitfields must
+        # be decoded (``mask_is_dq=True``); a perfectly clean, all-zero DQ
+        # frame handed to the stats as an integer "mask" would mark *every*
+        # pixel invalid and turn each reduction into NaN.
+        mask = _as_validity_mask(mask, is_dq=mask_is_dq, bad_bits=bad_bits)
+    payload = _pack_payload(flux, ivar, mask)
+    if transform is not None:
+        payload = transform(payload)
+    return payload
+
+
+class FitsTensorDataset(Dataset[Any]):
+    """General N-D IMAGE HDU → tensor (any rank).
+
+    Multi-HDU ``hdu=[…]`` stacks **flux** channels on dim 0. Optional
+    ``ivar_hdu`` / ``mask_hdu`` are companion tensors (never flux channels).
+
+    A ``mask_hdu`` companion is returned under the ``mask`` key as a
+    **boolean validity** mask (``True`` = valid), the convention every
+    transform and statistic in torchfits uses. Set ``mask_is_dq=True`` for an
+    integer FITS ``DQ`` bitfield so it is decoded through
+    :func:`~torchfits.transforms.mask_from_dq` (name the fatal bits with
+    ``bad_bits=``) rather than being reinterpreted as a validity array.
+    """
+
+    def __init__(
+        self,
+        paths: str | list[str],
+        hdu: HduSpec = 0,
+        ivar_hdu: HduSpec | None = None,
+        mask_hdu: HduSpec | None = None,
+        label_key: str | None = None,
+        labels: list[int] | None = None,
+        transform: Callable[..., Any] | None = None,
+        device: str = "cpu",
+        mmap: bool | str = "auto",
+        add_channel_dim: bool = False,
+        cache_dir: str | Path | None = None,
+        *,
+        mask_is_dq: bool = False,
+        bad_bits: int | Sequence[int] | None = None,
+        return_label: bool | None = None,
+        cache_layout: str | None = None,
+    ) -> None:
+        from torchfits._decoded import check_layout
+
+        self._return_label = _check_return_label(return_label, labels, label_key)
+        self.cache_layout = check_layout(cache_layout)
+        self.files = _resolve_paths(paths)
+        self.hdus = _as_hdu_list(hdu)
+        self.ivar_hdus = None if ivar_hdu is None else _as_hdu_list(ivar_hdu)
+        self.mask_hdus = None if mask_hdu is None else _as_hdu_list(mask_hdu)
+        if self.ivar_hdus is not None and len(self.ivar_hdus) != len(self.hdus):
+            raise ValueError("ivar_hdu must match hdu arity")
+        if self.mask_hdus is not None and len(self.mask_hdus) != len(self.hdus):
+            raise ValueError("mask_hdu must match hdu arity")
+        self.mask_is_dq = bool(mask_is_dq)
+        self.bad_bits = bad_bits
+        self.transform = transform
+        self.device = device
+        self.mmap = mmap
+        self.add_channel_dim = add_channel_dim
+        self.cache_dir = Path(cache_dir) if cache_dir is not None else None
+        self.hdu = self.hdus[0] if len(self.hdus) == 1 else self.hdus
+
+        if labels is not None:
+            if len(labels) != len(self.files):
+                raise ValueError(
+                    f"labels length {len(labels)} != files length {len(self.files)}"
+                )
+            self._labels = list(labels)
+        elif label_key is not None:
+            from torchfits import read_keys
+
+            self._labels = [
+                int(
+                    read_keys(
+                        _local_read_path(f, cache_dir=self.cache_dir),
+                        [label_key],
+                        hdu=self.hdus[0],
+                    )[label_key]
+                )
+                for f in self.files
+            ]
+        else:
+            self._labels = [0] * len(self.files)
+
+    def __len__(self) -> int:
+        return len(self.files)
+
+    def _load(
+        self,
+        path: str,
+        *,
+        layout: str | None = None,
+        fallback: Callable[[], str] | None = None,
+    ) -> torch.Tensor | dict[str, torch.Tensor]:
+        return _load_image_payload(
+            path,
+            hdus=self.hdus,
+            ivar_hdus=self.ivar_hdus,
+            mask_hdus=self.mask_hdus,
+            device=self.device,
+            mmap=self.mmap,
+            add_channel_dim=self.add_channel_dim,
+            transform=self.transform,
+            mask_is_dq=self.mask_is_dq,
+            bad_bits=self.bad_bits,
+            layout=layout,
+            fallback=fallback,
+        )
+
+    def __getitem__(self, idx: int) -> Any:
+        _share_cpus_in_worker()
+        decoded = _decoded_item(
+            self, self.files[idx], lambda _item: _item_read_path(self, idx)
+        )
+        if decoded is not None:
+            entry, layout = decoded
+            payload = self._load(
+                entry, layout=layout, fallback=lambda: _item_read_path(self, idx)
+            )
+        else:
+            payload = _read_item(self, idx, self._load)
+        if not self._return_label:
+            return payload
+        label = _label_tensor(self._labels[idx])
+        return payload, label
+
+    def __getitems__(self, indices: Sequence[int]) -> list[Any]:
+        """``[self[i] for i in indices]``, for ``DataLoader``'s batched fetch.
+
+        The common case -- one flux HDU, no companions, no decoded cache
+        layout -- reads each item without the per-item dispatch of
+        ``__getitem__`` (layout, payload assembly); a remote item still
+        resolves its cached copy (and prefetches ahead) first. Every other
+        case, and a subclass that changes how an item is read, goes through
+        ``__getitem__``. The items are the same.
+        """
+        _share_cpus_in_worker()
+        if (
+            self.__dict__.get("cache_layout") is not None
+            or self.ivar_hdus is not None
+            or self.mask_hdus is not None
+            or len(self.hdus) != 1
+            or type(self).__getitem__ is not FitsTensorDataset.__getitem__
+            or type(self)._load is not FitsTensorDataset._load
+        ):
+            return [self[i] for i in indices]
+        from torchfits import read
+
+        files = self.files
+        # Once every file is known local (recorded by _item_read_path), an
+        # item is read from its path without resolving it.
+        local = self.__dict__.get("_all_local_files")
+        all_local = (
+            local is not None
+            and local[0] is files
+            and local[1] == len(files)
+            and local[2]
+        )
+        hdu, device, mmap = self.hdus[0], self.device, self.mmap
+        add_channel_dim, transform = self.add_channel_dim, self.transform
+        labels = self._labels if self._return_label else None
+
+        def load(path: str) -> torch.Tensor:
+            flux = read(path, hdu=hdu, mode="image", device=device, mmap=mmap)
+            if not isinstance(flux, torch.Tensor):
+                raise TypeError(
+                    f"expected IMAGE tensor from {path} hdu={hdu!r}, got {type(flux)}"
+                )
+            return flux
+
+        out: list[Any] = []
+        for i in indices:
+            path = files[i]
+            if all_local and not is_remote_url(path):
+                flux = load(path)
+            else:
+                flux = _read_item(self, i, load)
+            if add_channel_dim and flux.ndim == 2:
+                flux = flux.unsqueeze(0)
+            payload = flux if transform is None else transform(flux)
+            out.append(
+                payload if labels is None else (payload, _label_tensor(labels[i]))
+            )
+        return out
+
+    def __repr__(self) -> str:
+        return (
+            f"FitsTensorDataset(n={len(self.files)}, hdu={self.hdu!r}, "
+            f"device={self.device!r})"
+        )
+
+
+class FitsImageDataset(FitsTensorDataset):
+    """2D image peer: multi-band HDUs → ``[C,H,W]``; ``add_channel_dim`` default True."""
+
+    def __init__(
+        self,
+        paths: str | list[str],
+        hdu: HduSpec = 0,
+        *,
+        add_channel_dim: bool = True,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(paths, hdu=hdu, add_channel_dim=add_channel_dim, **kwargs)
+
+    @classmethod
+    def from_bands(
+        cls,
+        paths: str | list[str],
+        bands: Sequence[str] | None = None,
+        *,
+        ivar_suffixes: Sequence[str] = _IVAR_SUFFIXES,
+        mask_suffixes: Sequence[str] = _MASK_SUFFIXES,
+        mask_is_dq: bool | None = None,
+        bad_bits: int | Sequence[int] | None = None,
+        **kwargs: Any,
+    ) -> "FitsImageDataset":
+        """Build a multi-band dataset by discovering image extensions by name.
+
+        ``bands=None`` selects every extension whose name does not look like a
+        companion (``G``, ``R``, ``Z`` — not ``G_IVAR`` / ``G_DQ``). Companion
+        IVAR / mask extensions are attached only when *every* selected band has
+        one, matched by suffix (``"G"`` → ``"G_IVAR"``, ``"G_MASK"/"G_DQ"``).
+        Band names come from ``EXTNAME``, falling back to
+        ``FILTER``/``BAND``/``HDU<n>``.
+
+        A ``*_DQ`` companion is decoded as a FITS bitfield through
+        :func:`~torchfits.transforms.mask_from_dq` (suffix-derived, so it needs
+        no extra arguments); pass ``mask_is_dq=False`` to override, or
+        ``bad_bits=`` to name the fatal bits. Either way the payload's
+        ``mask`` is a boolean validity mask where ``True`` means valid.
+
+        Use :func:`discover_bands` to inspect zeropoints before choosing
+        bands; see :meth:`BandInfo.flux_scale` for counts→flux conversion.
+        ``bands=None`` selects every extension whose name does not look like
+        a companion; if *every* extension looks like a companion, all of them
+        are selected.
+        """
+        files = _resolve_paths(paths)
+        if not files:
+            raise ValueError("no FITS paths matched")
+        infos = discover_bands(files[0])
+        available = [info.name for info in infos]
+        if bands is None:
+            selected = [info.name for info in infos if info.role == "flux"]
+            if not selected:
+                selected = available
+        else:
+            selected = list(bands)
+            missing = [b for b in selected if b not in set(available)]
+            if missing:
+                raise ValueError(
+                    f"bands not found in {files[0]!r}: {missing}; "
+                    f"available: {available}"
+                )
+        if not selected:
+            raise ValueError(f"no image bands found in {files[0]!r}")
+
+        known = set(available)
+
+        def _companion(band: str, suffixes: Sequence[str]) -> tuple[str, str] | None:
+            for suffix in suffixes:
+                if f"{band}{suffix}" in known:
+                    return f"{band}{suffix}", suffix
+            return None
+
+        ivar_hits = [
+            hit for hit in (_companion(b, ivar_suffixes) for b in selected) if hit
+        ]
+        mask_hits = [
+            hit for hit in (_companion(b, mask_suffixes) for b in selected) if hit
+        ]
+        attach_ivar = len(ivar_hits) == len(selected)
+        attach_mask = len(mask_hits) == len(selected)
+
+        # A ``*_DQ`` extension is a bitfield, not a validity mask. Decide from
+        # the suffixes so the caller does not have to: mixing the two kinds
+        # across bands is ambiguous, so say so instead of guessing.
+        detected_is_dq: bool | None = None
+        if attach_mask:
+            kinds = {suffix in _DQ_SUFFIXES for _, suffix in mask_hits}
+            if len(kinds) > 1:
+                raise ValueError(
+                    "mask companions mix DQ bitfields and plain masks across "
+                    "bands; build the dataset with explicit mask_hdu=/"
+                    "mask_is_dq= instead"
+                )
+            detected_is_dq = kinds.pop()
+
+        return cls(
+            files,
+            hdu=selected,
+            ivar_hdu=[name for name, _ in ivar_hits] if attach_ivar else None,
+            mask_hdu=[name for name, _ in mask_hits] if attach_mask else None,
+            mask_is_dq=detected_is_dq if mask_is_dq is None else mask_is_dq,
+            bad_bits=bad_bits,
+            **kwargs,
+        )
+
+    def band_zeropoints(self) -> dict[str, float | None]:
+        """``{band_name: zeropoint}`` for this dataset's flux HDUs.
+
+        Requires the flux HDUs to be named extensions (the ``from_bands``
+        path); unnamed integer HDUs are reported under ``"HDU<n>"``.
+        """
+        if not self.files:
+            return {}
+        names = {str(h) for h in self.hdus if isinstance(h, str)}
+        indices = {int(h) for h in self.hdus if isinstance(h, int)}
+        return {
+            info.name: info.zeropoint
+            for info in discover_bands(self.files[0])
+            if info.role == "flux" and (info.name in names or info.index in indices)
+        }
+
+    def __repr__(self) -> str:
+        return (
+            f"FitsImageDataset(n={len(self.files)}, hdu={self.hdu!r}, "
+            f"device={self.device!r})"
+        )
+
+
+class FitsCubeDataset(FitsTensorDataset):
+    """3D+ datacube peer (IFU / velocity / radio cubes).
+
+    The leading axis is the spectral (or velocity/channel) axis. Pick a single
+    channel with ``slice_index=`` or a contiguous band/IFU window with
+    ``spectral_slice=(start, stop)`` — the latter is what most IFU pipelines
+    want (e.g. a rest-wavelength range instead of the full cube). The two are
+    mutually exclusive.
+    """
+
+    def __init__(
+        self,
+        paths: str | list[str],
+        hdu: HduSpec = 0,
+        slice_index: int | None = None,
+        spectral_slice: tuple[int, int] | None = None,
+        *,
+        add_channel_dim: bool = False,
+        **kwargs: Any,
+    ) -> None:
+        self.slice_index, self.spectral_slice = _resolve_spectral_selection(
+            slice_index, spectral_slice
+        )
+        super().__init__(paths, hdu=hdu, add_channel_dim=add_channel_dim, **kwargs)
+
+    def __getitem__(self, idx: int) -> Any:
+        item = super().__getitem__(idx)
+        payload, label = item if self._return_label else (item, None)
+        sliced = _slice_leading(
+            payload,
+            index=self.slice_index,
+            window=self.spectral_slice,
+            axis=1 if len(self.hdus) > 1 else 0,
+        )
+        return (sliced, label) if self._return_label else sliced
+
+    def __repr__(self) -> str:
+        return (
+            f"FitsCubeDataset(n={len(self.files)}, hdu={self.hdu!r}, "
+            f"slice_index={self.slice_index!r}, "
+            f"spectral_slice={self.spectral_slice!r})"
+        )
+
+
+class FitsTensorIterableDataset(_EpochStream, IterableDataset[Any]):
+    """Sharded iterable general N-D IMAGE reader."""
+
+    def __init__(
+        self,
+        paths: str | list[str],
+        hdu: HduSpec = 0,
+        ivar_hdu: HduSpec | None = None,
+        mask_hdu: HduSpec | None = None,
+        transform: Callable[..., Any] | None = None,
+        device: str = "cpu",
+        mmap: bool | str = "auto",
+        shuffle: bool = False,
+        shuffle_buffer_size: int | None = None,
+        seed: int = 0,
+        rank: int | None = None,
+        world_size: int | None = None,
+        add_channel_dim: bool = False,
+        cache_dir: str | Path | None = None,
+        *,
+        mask_is_dq: bool = False,
+        bad_bits: int | Sequence[int] | None = None,
+        label_key: str | None = None,
+        labels: Sequence[int] | torch.Tensor | None = None,
+        cache_layout: str | None = None,
+    ) -> None:
+        from torchfits._decoded import check_layout
+
+        self.cache_layout = check_layout(cache_layout)
+        self.files = _resolve_paths(paths)
+        self.hdus = _as_hdu_list(hdu)
+        self.ivar_hdus = None if ivar_hdu is None else _as_hdu_list(ivar_hdu)
+        self.mask_hdus = None if mask_hdu is None else _as_hdu_list(mask_hdu)
+        if self.ivar_hdus is not None and len(self.ivar_hdus) != len(self.hdus):
+            raise ValueError("ivar_hdu must match hdu arity")
+        if self.mask_hdus is not None and len(self.mask_hdus) != len(self.hdus):
+            raise ValueError("mask_hdu must match hdu arity")
+        self.mask_is_dq = bool(mask_is_dq)
+        self.bad_bits = bad_bits
+        self.transform = transform
+        self.device = device
+        self.mmap = mmap
+        self.cache_dir = Path(cache_dir) if cache_dir is not None else None
+        # Per-file labels, as in FitsImageDataset; None keeps the payload-only
+        # stream. A label tensor is accepted and turned into a list of ints.
+        self.labels = _resolve_file_labels(
+            self.files,
+            label_key=label_key,
+            labels=labels.tolist() if isinstance(labels, torch.Tensor) else labels,
+            cache_dir=self.cache_dir,
+            hdu=self.hdus[0],
+        )
+        self.shuffle = shuffle
+        self.shuffle_buffer_size = shuffle_buffer_size
+        self.seed = seed
+        self._epoch_seed = _EpochSeed(seed)
+        self.rank = rank
+        self.world_size = world_size
+        self.add_channel_dim = add_channel_dim
+        self.hdu = self.hdus[0] if len(self.hdus) == 1 else self.hdus
+
+    def _generate(self) -> Iterator[Any]:
+        sharded_files, indices, worker_seed, rank, world_size = _shard_work_plan(
+            self.files, self.rank, self.world_size, self._epoch, self.shuffle
+        )
+        # Positional shard of the label list (same split as the files) so a
+        # label follows its file through rank/worker sharding and shuffling.
+        sharded_labels = (
+            _shard_sequence(self.labels, rank, world_size)
+            if self.labels is not None
+            else None
+        )
+
+        mark = 0  # look-ahead positions already handed to prefetch
+        for i, idx in enumerate(indices):
+            end = min(i + 1 + prefetch_window(), len(indices))
+            ahead = [sharded_files[indices[j]] for j in range(max(i + 1, mark), end)]
+            mark = max(mark, end)
+            item = sharded_files[idx]
+
+            def local(_item: str = item, _ahead: list[str] = ahead) -> str:
+                return _local_read_path(
+                    _item, prefetch_ahead=_ahead, cache_dir=self.cache_dir
+                )
+
+            decoded = _decoded_item(self, item, local)
+            payload = _load_image_payload(
+                decoded[0] if decoded is not None else local(),
+                layout=decoded[1] if decoded is not None else None,
+                fallback=local if decoded is not None else None,
+                hdus=self.hdus,
+                ivar_hdus=self.ivar_hdus,
+                mask_hdus=self.mask_hdus,
+                device=self.device,
+                mmap=self.mmap,
+                add_channel_dim=self.add_channel_dim,
+                transform=self.transform,
+                mask_is_dq=self.mask_is_dq,
+                bad_bits=self.bad_bits,
+            )
+            if sharded_labels is None:
+                yield payload
+            else:
+                yield payload, _label_tensor(sharded_labels[idx])
+
+    def __repr__(self) -> str:
+        return (
+            f"FitsTensorIterableDataset(n={len(self.files)}, hdu={self.hdu!r}, "
+            f"device={self.device!r})"
+        )
+
+
+class FitsImageIterableDataset(FitsTensorIterableDataset):
+    """2D image iterable peer (``add_channel_dim`` default True)."""
+
+    def __init__(
+        self,
+        paths: str | list[str],
+        hdu: HduSpec = 0,
+        *,
+        add_channel_dim: bool = True,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(paths, hdu=hdu, add_channel_dim=add_channel_dim, **kwargs)
+
+    def __repr__(self) -> str:
+        return (
+            f"FitsImageIterableDataset(n={len(self.files)}, hdu={self.hdu!r}, "
+            f"device={self.device!r})"
+        )
+
+
+class FitsCubeIterableDataset(FitsTensorIterableDataset):
+    """3D+ datacube streaming peer for IFU / velocity / radio cubes.
+
+    Same leading-axis selection as :class:`FitsCubeDataset`:
+    ``slice_index=`` for one channel, ``spectral_slice=(start, stop)`` for a
+    contiguous spectral window (mutually exclusive).
+    """
+
+    def __init__(
+        self,
+        paths: str | list[str],
+        hdu: HduSpec = 0,
+        slice_index: int | None = None,
+        spectral_slice: tuple[int, int] | None = None,
+        *,
+        add_channel_dim: bool = False,
+        **kwargs: Any,
+    ) -> None:
+        self.slice_index, self.spectral_slice = _resolve_spectral_selection(
+            slice_index, spectral_slice
+        )
+        super().__init__(paths, hdu=hdu, add_channel_dim=add_channel_dim, **kwargs)
+
+    def __iter__(self) -> Iterator[Any]:
+        for item in super().__iter__():
+            payload, label = item if self.labels is not None else (item, None)
+            sliced = _slice_leading(
+                payload,
+                index=self.slice_index,
+                window=self.spectral_slice,
+                axis=1 if len(self.hdus) > 1 else 0,
+            )
+            yield sliced if self.labels is None else (sliced, label)
+
+    def __repr__(self) -> str:
+        return (
+            f"FitsCubeIterableDataset(n={len(self.files)}, hdu={self.hdu!r}, "
+            f"slice_index={self.slice_index!r}, "
+            f"spectral_slice={self.spectral_slice!r})"
+        )
+
+
+class FitsSpectrumDataset(Dataset[Any]):
+    """1D spectra (IMAGE or table column), optional multi-arm layouts.
+
+    ``layout``:
+    - ``dict`` (default): per-arm ``{name: {flux, ivar?, mask?, wavelength?}}``
+      (flat keys for a single arm)
+    - ``stack``: flux ``[C, nwave]`` when arms share length
+    - ``concat``: one 1D flux with parallel ivar/mask/wavelength
+
+    Optional ``wavelength_hdu`` / ``wavelength_column`` attach a parallel
+    ``wavelength`` tensor so spectra can be resampled, rest-framed or
+    interpolated downstream. ``mask_hdu`` / ``mask_column`` attach a validity
+    mask; with ``mask_is_dq=True`` the integer extension is interpreted as a
+    FITS ``DQ`` bitfield through :func:`torchfits.transforms.mask_from_dq`
+    (see ``bad_bits``) instead of being used verbatim.
+
+    Returns the payload alone, or ``(payload, label)`` when ``labels=`` or
+    ``label_key=`` is supplied.
+    """
+
+    def __init__(
+        self,
+        paths: str | list[str],
+        hdu: HduSpec = 0,
+        ivar_hdu: HduSpec | None = None,
+        mask_hdu: HduSpec | None = None,
+        column: str | None = None,
+        ivar_column: str | None = None,
+        mask_column: str | None = None,
+        wavelength_column: str | None = None,
+        wavelength_hdu: HduSpec | None = None,
+        row: int | None = None,
+        layout: str = "dict",
+        label_key: str | None = None,
+        labels: list[int] | None = None,
+        transform: Callable[..., Any] | None = None,
+        device: str = "cpu",
+        mmap: bool | str = "auto",
+        cache_dir: str | Path | None = None,
+        *,
+        mask_is_dq: bool = False,
+        bad_bits: int | Sequence[int] | None = None,
+    ) -> None:
+        if layout not in {"dict", "stack", "concat"}:
+            raise ValueError("layout must be 'dict', 'stack', or 'concat'")
+        if mask_is_dq and mask_hdu is None and mask_column is None:
+            raise ValueError("mask_is_dq=True requires mask_hdu= or mask_column=")
+        if column is not None and (
+            wavelength_hdu is not None or mask_hdu is not None or ivar_hdu is not None
+        ):
+            # All three companions are read from columns on this path, so
+            # naming the HDU form would silently drop it. ``ivar_hdu`` was
+            # missing from this guard and was dropped without a word.
+            raise ValueError(
+                "table spectra read companions from columns; "
+                "use ivar_column=/mask_column=/wavelength_column= instead of *_hdu="
+            )
+        self.files = _resolve_paths(paths)
+        self.hdus = _as_hdu_list(hdu)
+        if column is not None and len(self.hdus) > 1:
+            raise ValueError("table column spectra only support a single arm")
+        if column is not None and not isinstance(self.hdus[0], int):
+            raise ValueError("table spectrum path requires integer hdu index")
+        self.ivar_hdus = None if ivar_hdu is None else _as_hdu_list(ivar_hdu)
+        self.mask_hdus = None if mask_hdu is None else _as_hdu_list(mask_hdu)
+        if self.ivar_hdus is not None and len(self.ivar_hdus) != len(self.hdus):
+            raise ValueError("ivar_hdu must match hdu arity")
+        self.wavelength_hdus = (
+            None if wavelength_hdu is None else _as_hdu_list(wavelength_hdu)
+        )
+        if self.wavelength_hdus is not None and len(self.wavelength_hdus) not in (
+            1,
+            len(self.hdus),
+        ):
+            raise ValueError("wavelength_hdu must be a single HDU or match hdu arity")
+        if self.mask_hdus is not None and len(self.mask_hdus) not in (
+            1,
+            len(self.hdus),
+        ):
+            raise ValueError("mask_hdu must be a single HDU or match hdu arity")
+        self.column = column
+        self.ivar_column = ivar_column
+        self.mask_column = mask_column
+        self.wavelength_column = wavelength_column
+        self.row = row
+        self.layout = layout
+        self.transform = transform
+        self.device = device
+        self.mmap = mmap
+        self.cache_dir = Path(cache_dir) if cache_dir is not None else None
+        self.hdu = self.hdus[0] if len(self.hdus) == 1 else self.hdus
+        self.mask_is_dq = bool(mask_is_dq)
+        self.bad_bits = bad_bits
+        resolved = _resolve_file_labels(
+            self.files,
+            label_key=label_key,
+            labels=labels,
+            cache_dir=self.cache_dir,
+            hdu=_label_hdu(self.hdus),
+        )
+        self.labels = resolved
+
+    def __len__(self) -> int:
+        return len(self.files)
+
+    def _to_1d(self, tensor: torch.Tensor, *, shared: bool = False) -> torch.Tensor:
+        if self.row is not None:
+            if shared and tensor.ndim == 1:
+                # One wavelength grid for every row (DESI ``B_WAVELENGTH``):
+                # it already is this row's grid.
+                return tensor
+            if tensor.ndim < 2:
+                raise ValueError(
+                    f"row={self.row} needs a multi-row HDU/column of rank >= 2, "
+                    f"but this one has shape {tuple(tensor.shape)}. Drop row= "
+                    "to read it as a single spectrum."
+                )
+            tensor = tensor[self.row]
+        if tensor.ndim > 1:
+            # Keep 2D [nspec, nwave] when row is unset; flatten true 1D leftovers.
+            if tensor.ndim == 2 and self.row is None:
+                return tensor
+            return tensor.reshape(-1)
+        return tensor
+
+    def _read_table_arm(self, path: str) -> dict[str, torch.Tensor]:
+        from torchfits import table as tf_table
+
+        if self.column is None:
+            raise ValueError("table spectrum path requires column=")
+        hdu = self.hdus[0]
+        if not isinstance(hdu, int):
+            raise ValueError("table spectrum path requires integer hdu index")
+        names = [self.column]
+        for extra in (
+            self.ivar_column,
+            self.mask_column,
+            self.wavelength_column,
+        ):
+            if extra is not None:
+                names.append(extra)
+        cols = tf_table.read_torch(
+            path, hdu=hdu, columns=names, device=self.device, mmap=self.mmap
+        )
+        out: dict[str, torch.Tensor] = {"flux": self._to_1d(cols[self.column])}
+        if self.ivar_column is not None:
+            out["ivar"] = self._to_1d(cols[self.ivar_column])
+        if self.mask_column is not None:
+            out["mask"] = _as_validity_mask(
+                self._to_1d(cols[self.mask_column]),
+                is_dq=self.mask_is_dq,
+                bad_bits=self.bad_bits,
+            )
+        if self.wavelength_column is not None:
+            out["wavelength"] = self._to_1d(cols[self.wavelength_column], shared=True)
+        return out
+
+    def _read_image_arms(self, path: str) -> list[dict[str, torch.Tensor]]:
+        # Every HDU of every arm (flux and companions) in one multi-HDU read.
+        wanted: list[tuple[int, str, HduRef]] = []
+        for i, hdu in enumerate(self.hdus):
+            wanted.append((i, "flux", hdu))
+            if self.ivar_hdus is not None:
+                wanted.append((i, "ivar", _pick_hdu(self.ivar_hdus, i)))
+            if self.mask_hdus is not None:
+                wanted.append((i, "mask", _pick_hdu(self.mask_hdus, i)))
+            if self.wavelength_hdus is not None:
+                wanted.append((i, "wavelength", _pick_hdu(self.wavelength_hdus, i)))
+        tensors = _read_images(
+            path, [h for _, _, h in wanted], device=self.device, mmap=self.mmap
+        )
+        arms: list[dict[str, torch.Tensor]] = [{} for _ in self.hdus]
+        for (i, field, _), tensor in zip(wanted, tensors):
+            value = self._to_1d(tensor, shared=field == "wavelength")
+            if field == "mask":
+                value = _as_validity_mask(
+                    value, is_dq=self.mask_is_dq, bad_bits=self.bad_bits
+                )
+            arms[i][field] = value
+        return arms
+
+    def _layout_arms(self, arms: list[dict[str, torch.Tensor]]) -> Any:
+        if self.layout == "dict":
+            if len(arms) == 1:
+                return arms[0]
+            return {_arm_name(self.hdus[i]): arm for i, arm in enumerate(arms)}
+        fluxes = [arm["flux"] for arm in arms]
+        extra_fields = ("ivar", "mask", "wavelength")
+        if self.layout == "stack":
+            lengths = {int(f.shape[-1]) for f in fluxes}
+            if len(lengths) != 1:
+                raise ValueError(
+                    "layout='stack' requires equal nwave per arm; "
+                    f"got lengths {sorted(lengths)}"
+                )
+            flux = torch.stack(fluxes, dim=0)
+            out: dict[str, torch.Tensor] = {"flux": flux}
+            for field in extra_fields:
+                if all(field in arm for arm in arms):
+                    out[field] = torch.stack([arm[field] for arm in arms], dim=0)
+            return out
+        # concat
+        flux = torch.cat(fluxes, dim=-1)
+        out = {"flux": flux}
+        for field in extra_fields:
+            if all(field in arm for arm in arms):
+                out[field] = torch.cat([arm[field] for arm in arms], dim=-1)
+        return out
+
+    def __getitem__(self, idx: int) -> Any:
+        _share_cpus_in_worker()
+
+        def load(path: str) -> Any:
+            if self.column is not None:
+                return self._read_table_arm(path)
+            return self._layout_arms(self._read_image_arms(path))
+
+        payload = _read_item(self, idx, load)
+        if self.transform is not None:
+            payload = self.transform(payload)
+        if self.labels is None:
+            return payload
+        return payload, _label_tensor(self.labels[idx])
+
+    def __repr__(self) -> str:
+        return (
+            f"FitsSpectrumDataset(n={len(self.files)}, hdu={self.hdu!r}, "
+            f"layout={self.layout!r}, column={self.column!r})"
+        )
+
+
+class FitsSpectrumIterableDataset(_EpochStream, IterableDataset[Any]):
+    """1D spectra streaming (IMAGE or table column), multi-arm layouts."""
+
+    def __init__(
+        self,
+        paths: str | list[str],
+        hdu: HduSpec = 0,
+        ivar_hdu: HduSpec | None = None,
+        mask_hdu: HduSpec | None = None,
+        column: str | None = None,
+        ivar_column: str | None = None,
+        mask_column: str | None = None,
+        wavelength_column: str | None = None,
+        wavelength_hdu: HduSpec | None = None,
+        row: int | None = None,
+        layout: str = "dict",
+        label_key: str | None = None,
+        labels: list[int] | None = None,
+        transform: Callable[..., Any] | None = None,
+        device: str = "cpu",
+        mmap: bool | str = "auto",
+        shuffle: bool = False,
+        shuffle_buffer_size: int | None = None,
+        seed: int = 0,
+        rank: int | None = None,
+        world_size: int | None = None,
+        cache_dir: str | Path | None = None,
+        *,
+        mask_is_dq: bool = False,
+        bad_bits: int | Sequence[int] | None = None,
+    ) -> None:
+        if layout not in {"dict", "stack", "concat"}:
+            raise ValueError("layout must be 'dict', 'stack', or 'concat'")
+        self.files = _resolve_paths(paths)
+        self.hdus = _as_hdu_list(hdu)
+        self.ivar_hdus = None if ivar_hdu is None else _as_hdu_list(ivar_hdu)
+        self.mask_hdus = None if mask_hdu is None else _as_hdu_list(mask_hdu)
+        if self.ivar_hdus is not None and len(self.ivar_hdus) != len(self.hdus):
+            raise ValueError("ivar_hdu must match hdu arity")
+        self.column = column
+        self.ivar_column = ivar_column
+        self.row = row
+        self.layout = layout
+        self.transform = transform
+        self.device = device
+        self.mmap = mmap
+        self.shuffle = shuffle
+        self.shuffle_buffer_size = shuffle_buffer_size
+        self.seed = seed
+        self._epoch_seed = _EpochSeed(seed)
+        self.rank = rank
+        self.world_size = world_size
+        self.cache_dir = Path(cache_dir) if cache_dir is not None else None
+        self.hdu = self.hdus[0] if len(self.hdus) == 1 else self.hdus
+        resolved = _resolve_file_labels(
+            self.files,
+            label_key=label_key,
+            labels=labels,
+            cache_dir=self.cache_dir,
+            hdu=_label_hdu(self.hdus),
+        )
+        self.labels = resolved
+        self._spec_reader = FitsSpectrumDataset(
+            self.files[:1],
+            hdu=self.hdu,
+            ivar_hdu=self.ivar_hdus,
+            mask_hdu=self.mask_hdus,
+            column=self.column,
+            ivar_column=self.ivar_column,
+            mask_column=mask_column,
+            wavelength_column=wavelength_column,
+            wavelength_hdu=wavelength_hdu,
+            row=self.row,
+            layout=self.layout,
+            device=self.device,
+            mmap=self.mmap,
+            mask_is_dq=mask_is_dq,
+            bad_bits=bad_bits,
+        )
+
+    def _generate(self) -> Iterator[Any]:
+        sharded_files, indices, worker_seed, rank, world_size = _shard_work_plan(
+            self.files, self.rank, self.world_size, self._epoch, self.shuffle
+        )
+        # Positional shard of the label list (same split as the files) so
+        # duplicate paths keep their own labels.
+        sharded_labels = (
+            _shard_sequence(self.labels, rank, world_size)
+            if self.labels is not None
+            else None
+        )
+
+        mark = 0  # look-ahead positions already handed to prefetch
+        for i, idx in enumerate(indices):
+            end = min(i + 1 + prefetch_window(), len(indices))
+            ahead = [sharded_files[indices[j]] for j in range(max(i + 1, mark), end)]
+            mark = max(mark, end)
+            path = _local_read_path(
+                sharded_files[idx], prefetch_ahead=ahead, cache_dir=self.cache_dir
+            )
+            if self.column is not None:
+                payload = self._spec_reader._read_table_arm(path)
+            else:
+                payload = self._spec_reader._layout_arms(
+                    self._spec_reader._read_image_arms(path)
+                )
+            if self.transform is not None:
+                payload = self.transform(payload)
+            if sharded_labels is None:
+                yield payload
+            else:
+                yield payload, _label_tensor(sharded_labels[idx])
+
+    def __repr__(self) -> str:
+        return (
+            f"FitsSpectrumIterableDataset(n={len(self.files)}, hdu={self.hdu!r}, "
+            f"layout={self.layout!r}, column={self.column!r})"
+        )
+
+
+def _check_staged_geometry(
+    flux_readers: Sequence[Any],
+    companions: Sequence[tuple[str, list[Any] | None, Sequence[Any]]],
+) -> None:
+    """Refuse flux bands / companions that are not pixel-aligned.
+
+    Cutout windows are drawn from the first flux band's geometry; a band or
+    companion of another shape would be cut at the same coordinates and
+    silently stacked (or clipped to an empty window), so mirror the
+    map-style checks (``_stack_flux`` / ``_check_companion_shape``).
+    """
+    shapes = [tuple(r.shape) for r in flux_readers]
+    if len(set(shapes)) != 1:
+        raise ValueError(
+            f"multi-HDU flux channels require identical shapes; got {sorted(set(shapes))}"
+        )
+    flux_shape = shapes[0]
+    for kind, hdus, readers in companions:
+        for hdu, reader in zip(hdus or [], readers):
+            shape = tuple(reader.shape)
+            if shape != flux_shape:
+                raise ValueError(
+                    f"{kind} companion {[hdu]} has shape {shape} but the flux has "
+                    f"{flux_shape}; a companion must be pixel-aligned with its flux "
+                    "image (the same shape)"
+                )
+
+
+def _reap_stage_dir(stage_root: Path, threads: list[threading.Thread]) -> None:
+    for thread in threads:
+        thread.join()
+    shutil.rmtree(stage_root, ignore_errors=True)
+
+
+class FitsStagedCutoutIterableDataset(_EpochStream, IterableDataset[Any]):
+    """Streaming cutouts from large remote or local FITS mosaics with ephemeral staging."""
+
+    def __init__(
+        self,
+        paths: str | list[str],
+        cutouts_per_file: int = 100,
+        cutout_size: int | tuple[int, int] = 128,
+        hdu: HduSpec = 0,
+        ivar_hdu: HduSpec | None = None,
+        mask_hdu: HduSpec | None = None,
+        *,
+        staging_dir: str | Path | None = None,
+        cleanup: bool = True,
+        cutout_generator: (
+            Callable[[int, int, int, int], tuple[int, int, int, int]] | None
+        ) = None,
+        transform: Callable[..., Any] | None = None,
+        device: str = "cpu",
+        add_channel_dim: bool = True,
+        shuffle_files: bool = False,
+        shuffle_buffer_size: int | None = None,
+        seed: int = 0,
+        rank: int | None = None,
+        world_size: int | None = None,
+        mask_is_dq: bool = False,
+        bad_bits: int | Sequence[int] | None = None,
+    ) -> None:
+        self.files = _resolve_paths(paths)
+        self._url_counts = Counter(self.files)
+        # Refuse, do not coerce. ``cutout_size`` two lines below already
+        # rejects its degenerate value, and ``max(1, ...)`` here made a
+        # dataset asked for zero cutouts per file hand back one per file
+        # instead -- silently, and with a ``__repr__`` that reported the
+        # coerced value as if it had been asked for.
+        requested_cutouts = int(cutouts_per_file)
+        if requested_cutouts < 1:
+            raise ValueError(f"cutouts_per_file must be >= 1; got {cutouts_per_file!r}")
+        self.cutouts_per_file = requested_cutouts
+        if isinstance(cutout_size, int):
+            self.cutout_size = (cutout_size, cutout_size)
+        else:
+            self.cutout_size = (int(cutout_size[0]), int(cutout_size[1]))
+        if self.cutout_size[0] < 1 or self.cutout_size[1] < 1:
+            raise ValueError(f"cutout_size must be positive; got {self.cutout_size!r}")
+        self.hdus = _as_hdu_list(hdu)
+        self.ivar_hdus = None if ivar_hdu is None else _as_hdu_list(ivar_hdu)
+        self.mask_hdus = None if mask_hdu is None else _as_hdu_list(mask_hdu)
+        if self.ivar_hdus is not None and len(self.ivar_hdus) != len(self.hdus):
+            raise ValueError("ivar_hdu must match hdu arity")
+        if self.mask_hdus is not None and len(self.mask_hdus) != len(self.hdus):
+            raise ValueError("mask_hdu must match hdu arity")
+        self.mask_is_dq = bool(mask_is_dq)
+        self.bad_bits = bad_bits
+        self.hdu = self.hdus[0] if len(self.hdus) == 1 else self.hdus
+        self.staging_dir = Path(staging_dir) if staging_dir is not None else None
+        self.cleanup = cleanup
+        self.cutout_generator = cutout_generator
+        self.transform = transform
+        self.device = device
+        self.add_channel_dim = add_channel_dim
+        self.shuffle_files = shuffle_files
+        self.shuffle_buffer_size = shuffle_buffer_size
+        self.seed = seed
+        self._epoch_seed = _EpochSeed(seed)
+        self.rank = rank
+        self.world_size = world_size
+
+    def _default_cutout_coords(
+        self, height: int, width: int, ch: int, cw: int, rng: Any
+    ) -> tuple[int, int, int, int]:
+        max_y = max(0, height - ch)
+        max_x = max(0, width - cw)
+        y1 = rng.randint(0, max_y) if max_y > 0 else 0
+        x1 = rng.randint(0, max_x) if max_x > 0 else 0
+        return x1, y1, min(width, x1 + cw), min(height, y1 + ch)
+
+    def _stage_root(self) -> tuple[Path, Path]:
+        """``(root, stage_root)`` for this iterator's staged downloads.
+
+        With ``cleanup=True`` every iterator stages into a private directory
+        that is removed at close: cleanup unlinks files, and a concurrent
+        iterator over the same remote that resolved the same shared path
+        would crash in its open window when the copy is unlinked. With
+        ``cleanup=False`` the shared staging root is kept so copies are
+        reused across iterators and epochs and nothing is ever deleted.
+        """
+        root = self.staging_dir or ephemeral_scratch_dir()
+        if not self.cleanup:
+            return root, root
+        root.mkdir(parents=True, exist_ok=True)
+        return root, Path(tempfile.mkdtemp(prefix="it-", dir=root))
+
+    def _generate(self) -> Iterator[Any]:
+        root, stage_root = self._stage_root()
+        scope = PrefetchScope()
+        try:
+            yield from self._cutout_stream(stage_root, scope)
+        finally:
+            # Look-ahead prefetches belong to this iterator: cancel them so
+            # they neither recreate the removed stage directory nor leave
+            # their (staging-gone) errors behind for the next iterator.
+            still_running = retire_prefetches(scope)
+            if self.cleanup and stage_root != root:
+                shutil.rmtree(stage_root, ignore_errors=True)
+                if still_running:
+                    # A transfer blocked in a network read stops at its next
+                    # check; sweep again once it has, in case it created a
+                    # file while the tree was being removed.
+                    threading.Thread(
+                        target=_reap_stage_dir,
+                        args=(stage_root, still_running),
+                        name="torchfits-stage-reaper",
+                        daemon=True,
+                    ).start()
+
+    def _cutout_stream(self, stage_root: Path, scope: PrefetchScope) -> Iterator[Any]:
+        from torchfits.io import open_subset_reader
+
+        sharded_files, indices, worker_seed, _, _ = _shard_work_plan(
+            self.files, self.rank, self.world_size, self._epoch, self.shuffle_files
+        )
+
+        rng = random.Random(worker_seed)
+        ch, cw = self.cutout_size
+
+        for i, idx in enumerate(indices):
+            file_ref = sharded_files[idx]
+            is_remote = is_remote_url(file_ref)
+            ahead = [
+                sharded_files[indices[j]]
+                for j in range(i + 1, min(i + 3, len(indices)))
+            ]
+            local_path = _local_read_path(
+                file_ref, prefetch_ahead=ahead, cache_dir=stage_root, scope=scope
+            )
+
+            try:
+                with contextlib.ExitStack() as stack:
+                    flux_readers = [
+                        stack.enter_context(
+                            open_subset_reader(local_path, hdu=h, device=self.device)
+                        )
+                        for h in self.hdus
+                    ]
+                    ivar_readers = (
+                        [
+                            stack.enter_context(
+                                open_subset_reader(
+                                    local_path, hdu=h, device=self.device
+                                )
+                            )
+                            for h in self.ivar_hdus
+                        ]
+                        if self.ivar_hdus is not None
+                        else []
+                    )
+                    mask_readers = (
+                        [
+                            stack.enter_context(
+                                open_subset_reader(
+                                    local_path, hdu=h, device=self.device
+                                )
+                            )
+                            for h in self.mask_hdus
+                        ]
+                        if self.mask_hdus is not None
+                        else []
+                    )
+
+                    _check_staged_geometry(
+                        flux_readers,
+                        [
+                            ("ivar", self.ivar_hdus, ivar_readers),
+                            ("mask", self.mask_hdus, mask_readers),
+                        ],
+                    )
+                    height, width = flux_readers[0].shape
+                    for _ in range(self.cutouts_per_file):
+                        if self.cutout_generator is not None:
+                            x1, y1, x2, y2 = self.cutout_generator(
+                                height, width, ch, cw
+                            )
+                        else:
+                            x1, y1, x2, y2 = self._default_cutout_coords(
+                                height, width, ch, cw, rng
+                            )
+
+                        flux_cuts = [
+                            r.read_subset(x1, y1, x2, y2) for r in flux_readers
+                        ]
+                        if len(flux_cuts) == 1:
+                            flux = (
+                                flux_cuts[0].unsqueeze(0)
+                                if self.add_channel_dim and flux_cuts[0].ndim == 2
+                                else flux_cuts[0]
+                            )
+                        else:
+                            flux = torch.stack(flux_cuts, dim=0)
+
+                        if self.ivar_hdus is not None:
+                            ivar_cuts = [
+                                r.read_subset(x1, y1, x2, y2) for r in ivar_readers
+                            ]
+                            ivar = (
+                                torch.stack(ivar_cuts, dim=0)
+                                if len(ivar_cuts) > 1
+                                else (
+                                    ivar_cuts[0].unsqueeze(0)
+                                    if self.add_channel_dim and ivar_cuts[0].ndim == 2
+                                    else ivar_cuts[0]
+                                )
+                            )
+                        else:
+                            ivar = None
+
+                        if self.mask_hdus is not None:
+                            mask_cuts = [
+                                r.read_subset(x1, y1, x2, y2) for r in mask_readers
+                            ]
+                            mask = (
+                                torch.stack(mask_cuts, dim=0)
+                                if len(mask_cuts) > 1
+                                else (
+                                    mask_cuts[0].unsqueeze(0)
+                                    if self.add_channel_dim and mask_cuts[0].ndim == 2
+                                    else mask_cuts[0]
+                                )
+                            )
+                        else:
+                            mask = None
+                        if mask is not None:
+                            # Same validity convention as the map-style readers.
+                            mask = _as_validity_mask(
+                                mask, is_dq=self.mask_is_dq, bad_bits=self.bad_bits
+                            )
+
+                        if ivar is not None or mask is not None:
+                            payload: Any = {"flux": flux}
+                            if ivar is not None:
+                                payload["ivar"] = ivar
+                            if mask is not None:
+                                payload["mask"] = mask
+                        else:
+                            payload = flux
+
+                        if self.transform is not None:
+                            payload = self.transform(payload)
+                        yield payload
+            finally:
+                # Keep the staged copy while another occurrence of the same
+                # URL still needs it (later in this shard or a sibling
+                # worker's); unlinking it there would race their open.
+                if self.cleanup and is_remote and self._url_counts[file_ref] < 2:
+                    cleanup_downloaded_file(local_path)
+
+    def __repr__(self) -> str:
+        return (
+            f"FitsStagedCutoutIterableDataset(n_files={len(self.files)}, "
+            f"cutouts_per_file={self.cutouts_per_file}, cutout_size={self.cutout_size})"
+        )
