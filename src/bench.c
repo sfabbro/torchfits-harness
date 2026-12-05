@@ -17,7 +17,7 @@ void ffpmsg(const char *m) { (void)m; }
 static uint64_t rng = 88172645463325252ULL;
 static double unif(void) { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return (rng >> 11) * (1.0 / 9007199254740992.0); }
 static double gauss(void) { double u = unif() + 1e-300, v = unif(); return sqrt(-2 * log(u)) * cos(6.283185307179586 * v); }
-static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + 1e-9 * t.tv_nsec; }
+static double now(void) { struct timespec t; timespec_get(&t, TIME_UTC); return t.tv_sec + 1e-9 * t.tv_nsec; }
 /* Decode one 100x100 tile (10000 px) repeatedly, like a tiled image. */
 #define NX 10000
 int main(void)

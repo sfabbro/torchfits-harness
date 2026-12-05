@@ -853,6 +853,16 @@ static int done_outputing_bits(Buffer *buffer)
 #if defined(__GNUC__) || defined(__clang__)
 #define RICE_INLINE static inline __attribute__((always_inline))
 #define RICE_CLZ64(x) __builtin_clzll(x)
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))
+#include <intrin.h>
+#define RICE_INLINE static __forceinline
+static __forceinline int rice_clz64(uint64_t x)  /* x != 0 */
+{
+    unsigned long i;
+    _BitScanReverse64(&i, x);
+    return 63 - (int)i;
+}
+#define RICE_CLZ64(x) rice_clz64(x)
 #else
 #define RICE_INLINE static inline
 static int rice_clz64(uint64_t x)  /* x != 0 */
@@ -878,6 +888,9 @@ RICE_INLINE uint64_t rice_be64(const unsigned char *p)
 #elif (defined(__GNUC__) || defined(__clang__)) && defined(__BYTE_ORDER__) && \
     defined(__ORDER_BIG_ENDIAN__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
     memcpy(&w, p, 8);
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))
+    memcpy(&w, p, 8);
+    w = _byteswap_uint64(w);
 #else
     w = ((uint64_t)p[0] << 56) | ((uint64_t)p[1] << 48) |
         ((uint64_t)p[2] << 40) | ((uint64_t)p[3] << 32) |
@@ -1011,18 +1024,17 @@ RICE_INLINE int rice_decode(unsigned char *c, int clen, void *array, int nx,
                 /* low-entropy block: every difference is zero */
                 for ( ; i < imax; i++) RICE_STORE(lastpix);
             } else if (fs == fsmax) {
-                /* high-entropy block: each difference stored in bbits bits */
+                /* high-entropy block: each difference stored in bbits bits,
+                   read straight from the stream (pos steps by bbits, so the
+                   loads do not wait on each other) */
                 for ( ; i < imax; i++) {
-                    if (cnt < bbits) {
-                        if (pos >= fastend) goto checked;
-                        RICE_RELOAD();
-                    }
-                    diff = (unsigned int)(bb >> (64 - bbits));
-                    bb <<= bbits;
-                    cnt -= bbits;
+                    if (pos >= fastend) goto checked;
+                    diff = (unsigned int)((rice_be64(buf + (pos >> 3)) << (pos & 7)) >> (64 - bbits));
                     pos += (uint64_t)bbits;
                     RICE_UNMAP_STORE();
                 }
+                if (pos < fastend) RICE_RELOAD();
+                else cnt = 0;  /* the next FS code goes to the checked loop */
             } else if (fs < fsmax) {
                 /* Rice codes: nzero zeros, a one, then fs bits */
                 const int c1 = fs + 1;

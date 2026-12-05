@@ -38,3 +38,23 @@ jobs:
         run: |
           ${{ matrix.cc }} -O3 bench.c new.o ref.o -lm -o bench
           for k in 1 2 3; do echo "== run $k"; ./bench; done
+  rice-msvc:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: differential test and benchmark (MSVC /O2)
+        working-directory: src
+        shell: cmd
+        run: |
+          cl 2>&1 | findstr /C:"Version"
+          cl /nologo /O2 /std:c11 /W3 /I. /c ricecomp_new.c ref_decoders.c difftest.c bench.c || exit /b 1
+          link /nologo difftest.obj ricecomp_new.obj ref_decoders.obj /out:difftest.exe || exit /b 1
+          difftest.exe 300000 || exit /b 1
+          link /nologo bench.obj ricecomp_new.obj ref_decoders.obj /out:bench.exe || exit /b 1
+          echo == run 1
+          bench.exe
+          echo == run 2
+          bench.exe
+          echo == run 3
+          bench.exe
