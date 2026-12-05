@@ -402,6 +402,35 @@ def _cleanup_state(key: _StateKey) -> None:
         _prefetch_scopes.pop(key, None)
 
 
+def _serve_cached(cache_key: str, dest: str) -> str:
+    """Count and return the verified cached copy *dest*, dropping any
+    finished prefetch state for it."""
+    _store.touch(dest)
+    _store.count("remote_hits")
+    if _prefetch_threads or _prefetch_errors:
+        key = _state_key(cache_key, dest)
+        if key in _prefetch_threads or key in _prefetch_errors:
+            _cleanup_state(key)
+    return dest
+
+
+def _quiet_cached_path(path: str, cache_dir: Path | None = None) -> str | None:
+    """The cached copy of remote *path* if this process verified it and its
+    directory has not changed since, found without a ``stat`` of it
+    (:func:`_cache_store.quietly_verified`); else ``None``.
+
+    A copy another process removed within the last second is still
+    returned, so only a caller that resolves *path* again when the copy
+    fails to open uses this (``datasets._read_item``).
+    """
+    if not is_remote_url(path):
+        return None
+    cache_key, _dest, dest_str = _placement(path, cache_dir)
+    if not _store.quietly_verified(dest_str):
+        return None
+    return _serve_cached(cache_key, dest_str)
+
+
 def resolve_local_path(
     path: str,
     *,
@@ -418,17 +447,10 @@ def resolve_local_path(
     # Cache key: normalized vos URI so short and long forms share one file;
     # signed-URL signatures are not part of it.
     cache_key, dest, dest_str = _placement(path, cache_dir)
-    if _store.quietly_verified(dest_str):
+    if _store.is_verified(dest_str):
         # Warm epochs: an entry this process already proved complete and
-        # that has not changed since (no stat while its directory is
-        # unchanged; a dataset re-resolves an entry that vanished).
-        _store.touch(dest_str)
-        _store.count("remote_hits")
-        if _prefetch_threads or _prefetch_errors:
-            key = _state_key(cache_key, dest_str)
-            if key in _prefetch_threads or key in _prefetch_errors:
-                _cleanup_state(key)
-        return dest_str
+        # that has not changed since (one stat).
+        return _serve_cached(cache_key, dest_str)
     key = _state_key(cache_key, dest)
     if dest.is_file():
         if not _store.entry_is_complete_for(open_source(path), dest):
