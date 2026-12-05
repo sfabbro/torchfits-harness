@@ -1,0 +1,40 @@
+name: probe-rice
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  rice:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+        cc: [gcc, clang]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: toolchain
+        run: |
+          command -v ${{ matrix.cc }} || (sudo apt-get update && sudo apt-get install -y ${{ matrix.cc }})
+          ${{ matrix.cc }} --version | head -1
+          uname -m; nproc; grep -m1 'model name\|CPU part' /proc/cpuinfo || true
+          lscpu | grep -i 'model name\|mhz' || true
+      - name: differential test (-O3)
+        working-directory: src
+        run: |
+          ${{ matrix.cc }} -O3 -Wall -Wextra -Wno-unused-parameter -I. -c ricecomp_new.c -o new.o
+          ${{ matrix.cc }} -O3 -I. -c ref_decoders.c -o ref.o
+          ${{ matrix.cc }} -O3 -c difftest.c -o difftest.o
+          ${{ matrix.cc }} difftest.o new.o ref.o -o difftest
+          ./difftest 300000
+      - name: differential test (ASan + UBSan)
+        working-directory: src
+        run: |
+          sudo sysctl -w vm.mmap_rnd_bits=28 || true
+          ${{ matrix.cc }} -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fsanitize-recover=undefined \
+            -I. difftest.c ricecomp_new.c ref_decoders.c -o difftest_san
+          UBSAN_OPTIONS=suppressions=$PWD/ubsan.supp:halt_on_error=1:print_stacktrace=1 ./difftest_san 300000
+      - name: benchmark (-O3)
+        working-directory: src
+        run: |
+          ${{ matrix.cc }} -O3 bench.c new.o ref.o -lm -o bench
+          for k in 1 2 3; do echo "== run $k"; ./bench; done
