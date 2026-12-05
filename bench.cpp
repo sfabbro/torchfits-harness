@@ -48,7 +48,7 @@ int main(int argc, char** argv) {
     const char* path = argc > 1 ? argv[1] : "img.bin";
     int iters = argc > 2 ? atoi(argv[2]) : 40;
     int ncpu = (int)std::thread::hardware_concurrency();
-    size_t sizes[] = {1u << 20, 4u << 20, 16u << 20, 64u << 20};
+    size_t sizes[] = {2u << 20, 4u << 20, 16u << 20, 64u << 20};
     printf("cpus %d\n%-8s %-22s %9s %9s\n", ncpu, "MB", "variant", "median", "min");
     for (size_t nbytes : sizes) {
         {
@@ -64,12 +64,12 @@ int main(int argc, char** argv) {
         struct V { const char* name; int kind; int T; size_t chunk; };
         std::vector<V> vs = {
             {"whole+convert", 0, 1, 0},
-            {"chunk64K serial", 1, 1, 64 << 10},
-            {"chunk256K serial", 1, 1, 256 << 10},
-            {"chunk1M serial", 1, 1, 1 << 20},
-            {"chunk256K T2", 1, 2, 256 << 10},
+            {"chunk128K T4", 1, 4, 128 << 10},
             {"chunk256K T4", 1, 4, 256 << 10},
-            {"chunk256K T8", 1, std::min(8, ncpu), 256 << 10},
+            {"chunk512K T4", 1, 4, 512 << 10},
+            {"chunk1M T4", 1, 4, 1 << 20},
+            {"chunk2M T4", 1, 4, 2 << 20},
+            {"chunk512K T2", 1, 2, 512 << 10},
             {"whole T4 (no chunk)", 2, 4, 0},
             {"mmap+convert", 3, 1, 0},
         };
