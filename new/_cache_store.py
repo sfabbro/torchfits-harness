@@ -799,8 +799,9 @@ _verified_lock = threading.Lock()
 # directory and second instead of stat-ing every file.
 _DIR_RECHECK_S = 1.0
 _dir_sigs: dict[str, tuple[tuple[int, int] | None, float]] = {}
-# Entry -> the directory signature under which it was last found unchanged.
-_quiet_since: dict[str, tuple[int, int]] = {}
+# Entry -> (its directory, the directory signature under which it was last
+# found unchanged). Every removal from _verified removes the entry here too.
+_quiet_since: dict[str, tuple[str, tuple[int, int]]] = {}
 
 
 def _dir_sig(directory: str) -> tuple[int, int] | None:
@@ -841,17 +842,19 @@ def quietly_verified(dest: Path | str) -> bool:
     entry. An entry removed in that second is still answered verified; its
     reader then fails to open it and resolves it again."""
     key = os.fspath(dest)
+    quiet = _quiet_since.get(key)
+    if quiet is not None and _dir_sig(quiet[0]) == quiet[1]:
+        return True
     if key not in _verified:
         return False
-    sig = _dir_sig(os.path.dirname(key))
-    if sig is not None and _quiet_since.get(key) == sig:
-        return True
+    directory = os.path.dirname(key)
+    sig = _dir_sig(directory)
     if not is_verified(key):
         return False
     if sig is not None:
         if len(_quiet_since) > 65536:
             _quiet_since.clear()
-        _quiet_since[key] = sig
+        _quiet_since[key] = (directory, sig)
     return True
 
 
@@ -995,17 +998,18 @@ _TOUCH_INTERVAL = 60.0
 _touched: dict[str, float] = {}
 
 
-def touch(entry: Path) -> None:
+def touch(entry: Path | str) -> None:
     """Mark *entry* recently used (sidecar mtime), at most once a minute."""
     now = time.monotonic()
-    key = str(entry)
+    key = os.fspath(entry)
     last = _touched.get(key)
     if last is not None and now - last < _TOUCH_INTERVAL:
         return
     _touched[key] = now
-    side = sidecar_path(entry)
+    path = Path(key)
+    side = sidecar_path(path)
     try:
-        os.utime(side if side.exists() else entry)
+        os.utime(side if side.exists() else path)
     except OSError:
         pass
 
