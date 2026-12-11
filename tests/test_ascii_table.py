@@ -44,7 +44,11 @@ def test_ascii_table(tmp_path):
     table_hdu = hdul[1]
     data = table_hdu.data
 
-    assert torch.allclose(data["a"], torch.tensor([1, 2, 3], dtype=torch.int32))
+    # astropy writes the int64 column as TFORM I10, which can hold values past
+    # int32 (9999999999), so torchfits reads it as int64 (CFITSIO types an Iw
+    # field wider than 4 digits as C long).
+    assert data["a"].dtype == torch.int64
+    assert torch.equal(data["a"], torch.tensor([1, 2, 3], dtype=torch.int64))
     assert torch.allclose(data["b"], torch.tensor([4.5, 5.5, 6.5], dtype=torch.float64))
 
     # ASCII string columns come back as byte codes ('x' == 120).

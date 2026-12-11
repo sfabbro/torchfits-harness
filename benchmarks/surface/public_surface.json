@@ -486,6 +486,10 @@
       "kind": "method"
     },
     {
+      "path": "torchfits.data.BandInfo.selector",
+      "kind": "property"
+    },
+    {
       "path": "torchfits.data.BandInfo.to_dict",
       "kind": "method"
     },

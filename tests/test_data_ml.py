@@ -782,16 +782,12 @@ class TestSpectrumIterableLabelIntegrity:
         from torchfits.data import FitsSpectrumDataset
 
         fixture = tmp_path / "spec.fits"
-        header = fits.PrimaryHDU().header
-        header["CLASS"] = 3
-        fits.HDUList(
-            [
-                fits.PrimaryHDU(header=header),
-                fits.ImageHDU(
-                    np.arange(8, dtype=np.float32)[None, :].repeat(2, 0), name="FLUX"
-                ),
-            ]
-        ).writeto(str(fixture), overwrite=True)
+        # label_key is read from the selected HDU (hdu="FLUX"), not the primary.
+        flux = fits.ImageHDU(
+            np.arange(8, dtype=np.float32)[None, :].repeat(2, 0), name="FLUX"
+        )
+        flux.header["CLASS"] = 3
+        fits.HDUList([fits.PrimaryHDU(), flux]).writeto(str(fixture), overwrite=True)
         server = fits_http({"/spec.fits": fixture.read_bytes()})
         url = server.url("spec.fits")
 
