@@ -388,21 +388,29 @@ def _process_peak_rss(row: dict[str, Any]) -> str:
 
 
 def _cpu_description() -> str:
-    """Host CPUs and, in a container, the cgroup quota that actually limits it.
+    """Host CPUs and, in a container, what actually limits the run: the
+    affinity mask and the cgroup CPU quota.
 
-    A CANFAR session sees all 192 CPUs of its host but may use 8: reporting
-    os.cpu_count() alone overstated the machine a run had.
+    A CANFAR session sees all 192 CPUs of its host but may use 4 or 8:
+    reporting os.cpu_count() alone overstated the machine a run had.
     """
     import os
 
     host = os.cpu_count()
+    limits = []
+    if hasattr(os, "sched_getaffinity"):
+        allowed = len(os.sched_getaffinity(0))
+        if host and 0 < allowed < host:
+            limits.append(f"{allowed} by affinity")
     try:
         quota, period = Path("/sys/fs/cgroup/cpu.max").read_text().split()[:2]
+        if quota != "max":
+            limits.append(f"{int(quota) / int(period):g} by cgroup quota")
     except (OSError, ValueError):
+        pass
+    if not limits:
         return f"{host}"
-    if quota == "max":
-        return f"{host}"
-    return f"{host} on the host, {int(quota) / int(period):g} by cgroup quota"
+    return f"{host} on the host, " + ", ".join(limits)
 
 
 def write_summary(
