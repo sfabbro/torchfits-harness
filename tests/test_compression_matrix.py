@@ -99,13 +99,15 @@ requires_fpack = pytest.mark.skipif(not _FPACK, reason="fpack CLI not available"
 @pytest.fixture(scope="module")
 def bzip2_available(tmp_path_factory):
     """True when the built library includes BZIP2_1 (needs libbz2 at build
-    time; plain `pip install` without a conda env disables it)."""
+    time; plain `pip install` without a conda env disables it). Such a build
+    refuses BZIP2_1 up front with ValueError; older ones failed in CFITSIO
+    with RuntimeError."""
     probe = str(tmp_path_factory.mktemp("bzip2_probe") / "probe.fits")
     data = torch.zeros(8, 8, dtype=torch.int16)
     try:
         torchfits.write(probe, data, overwrite=True, compress="BZIP2_1")
         return True
-    except RuntimeError:
+    except (RuntimeError, ValueError):
         return False
 
 
