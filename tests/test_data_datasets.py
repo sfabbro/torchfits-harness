@@ -187,6 +187,9 @@ def test_remote_cache_path_stable(tmp_path, monkeypatch):
     )
 
     monkeypatch.setenv("TORCHFITS_REMOTE_CACHE", str(tmp_path))
+    # Without this, a host with a node-local tier (SLURM_TMPDIR, a job TMPDIR,
+    # CANFAR's /scratch) places the entry there, fastest tier first.
+    monkeypatch.setenv("TORCHFITS_LOCAL_CACHE", "off")
     url = "https://example.edu/data/sample.fits"
     assert is_http_url(url)
     a = cache_path_for_url(url)
