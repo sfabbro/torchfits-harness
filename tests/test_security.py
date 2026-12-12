@@ -156,11 +156,19 @@ def test_security_cve_cfitsio_command_injection(filename, tmp_path, monkeypatch,
     assert os.listdir(work) == [], "a rejected read created a file"
 
     # 2. A valid FITS file exists under the literal hostile name: the guard
-    # must still refuse it rather than open (or execute) anything.
+    # must still refuse it rather than open (or execute) anything. Leading
+    # spaces are CFITSIO's open prefix, not part of the name: since torchfits
+    # 1.4.1 every route checks and opens the file after them, as CFITSIO
+    # does, so that file is planted too (a missing one would end the routes
+    # at "FITS file not found" before the guard).
     literal = work / filename
-    literal.parent.mkdir(parents=True, exist_ok=True)
     fits.PrimaryHDU(np.zeros((2, 2), dtype=np.float32)).writeto(work / "ok.fits")
-    literal.write_bytes((work / "ok.fits").read_bytes())
+    planted = [literal]
+    if filename.lstrip(" ") != filename:
+        planted.append(work / filename.lstrip(" "))
+    for target in planted:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes((work / "ok.fits").read_bytes())
     original = literal.read_bytes()
     for label, call in _INJECTION_READERS.items():
         # The native guard, or the Python URL gate for a scheme torchfits
@@ -173,7 +181,7 @@ def test_security_cve_cfitsio_command_injection(filename, tmp_path, monkeypatch,
         native.open_fits_file(filename, "r")
     for argv in (["info", filename], ["header", filename], ["stats", filename]):
         assert cli_main(argv) != 0, argv
-    assert literal.read_bytes() == original
+    assert all(target.read_bytes() == original for target in planted)
 
     # 3. Nothing executed: no shim ran, no builtin echo/id output, and the
     # canary target of the touch payloads does not exist.
