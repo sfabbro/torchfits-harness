@@ -52,7 +52,12 @@ def test_every_comparator_has_a_driver_in_each_domain_it_claims() -> None:
 
 
 def test_registered_comparators_are_present_in_the_pixi_env() -> None:
-    # The harness env ships all of them (conda-forge cfitsio, fitsverify).
+    # The harness env ships all of them (conda-forge cfitsio, fitsverify). A
+    # plain venv (the CANFAR matrix leg) has no conda-forge binaries.
+    import os
+
+    if not os.environ.get("PIXI_ENVIRONMENT_NAME"):
+        pytest.skip("not the harness pixi env (conda-forge comparator binaries)")
     for name in DECISION + ("imcopy",):
         assert comparators.missing(name) == "", (name, comparators.missing(name))
         assert comparators.version(name)
