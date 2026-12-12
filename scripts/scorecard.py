@@ -129,7 +129,16 @@ def run_host(run_dir: Path) -> tuple[str, str]:
 
 
 def _release_name(spec: str) -> str:
-    return "r" + spec.split("==", 1)[-1] if "==" in spec else "release"
+    """``r<version>`` for ``torchfits==X``, a ``torchfits-X-*.whl`` wheel (the
+    CANFAR lanes' source build of a release) or ``git+URL@vX``."""
+    if "==" in spec:
+        return "r" + spec.split("==", 1)[-1]
+    name = Path(spec).name
+    if name.startswith("torchfits-") and name.endswith(".whl"):
+        return "r" + name.split("-")[1]
+    if spec.startswith("git+") and "@" in spec:
+        return "r" + spec.rsplit("@", 1)[-1].removeprefix("v")
+    return "release"
 
 
 def run_bench(args: argparse.Namespace) -> Path:
@@ -299,8 +308,9 @@ def render(run_dir: Path, args: argparse.Namespace) -> str:
     for r in releases:
         rv = subj.get(r, {})
         out.append(
-            f"Release `{r}`: torchfits {rv.get('torchfits', '?')}"
-            + (" (own torch in its venv)" if rv.get("torch_installed_in_venv") else "")
+            f"Release `{r}`: torchfits {rv.get('torchfits', '?')} "
+            f"({rv.get('source', rv.get('spec', '?'))})"
+            + (", own torch in its venv" if rv.get("torch_installed_in_venv") else "")
             + "."
         )
     floor_desc = (

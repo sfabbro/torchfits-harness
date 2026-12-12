@@ -97,6 +97,16 @@ it ends; `pack_summary.txt` has one line per step and `gpu_samples.csv` the
   runs: they perturb each other's timings.
 - The scorecard is CPU work and runs in a CPU session (`noise-floor` then
   `scorecard` lanes), not on the GPU slice.
+- Compare like with like. A candidate built in the session from source is
+  scored against the release built the same way:
+  `TORCHFITS_SCORECARD_RELEASE=git+https://github.com/astroai/torchfits@v1.4.0`.
+  Every lane that times the release (`scorecard`, `thread-sweep`, the
+  `probe-*` lanes) builds the release once per run. Do not use the PyPI wheel
+  there. On one node (2026-12-12, `probe-cutout`) the 1.4.0 wheel ran about
+  7 % faster than both the candidate and 1.4.0 built in the session, on every
+  operation including single system calls. Against the wheel, the candidate
+  would show that 7 % as a regression. Wheels are compared with wheels: a
+  release candidate's CI wheels against the last release's.
 - `TFH_AB_RUSAGE=1`, passed to the launcher, reaches the session: every
   bench_ab run there (the noise floor and the scorecard too) then records
   each call's minor and major page faults, outside the timed interval, in

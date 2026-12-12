@@ -26,7 +26,8 @@
 #   TORCHFITS_CORPUS_TIER  ci | full                                      [ci]
 #   TORCHFITS_LANE_SECS    per-lane wall-clock cap                        [1800]
 #   TORCHFITS_GPU          set to 1 by the launcher for GPU lanes
-#   TORCHFITS_SCORECARD_RELEASE  release the scorecard compares with  [torchfits==1.3.3]
+#   TORCHFITS_SCORECARD_RELEASE  release the scorecard compares with: a pip spec
+#                          or git+URL@REF, built in the session   [torchfits==1.3.3]
 #   TORCHFITS_SWEEP_FILTER   thread-sweep: case_id regex                  [table_large_where|cutout_rice_100]
 #   TORCHFITS_SWEEP_VAR      thread-sweep: the variable swept    [TORCHFITS_NUM_THREADS]
 #   TORCHFITS_SWEEP_THREADS  thread-sweep: its values (0: unset)  [1,2,4,8,0]
@@ -488,6 +489,7 @@ lane_thread_sweep() {
   local values="${TORCHFITS_SWEEP_THREADS:-1,2,4,8,0}"
   local out="${RUN_DIR}/thread-sweep" spec extra=()
   mkdir -p "$out"
+  resolve_release || return 1
   resolve_extra_subjects || return 1
   for spec in ${EXTRA_SUBJECTS[@]+"${EXTRA_SUBJECTS[@]}"}; do extra+=(--subject "$spec"); done
   for ((r = 1; r <= ${TORCHFITS_SWEEP_REPEATS:-1}; r++)); do
@@ -499,7 +501,7 @@ lane_thread_sweep() {
         --case-budget "${TORCHFITS_SWEEP_BUDGET:-6}" \
         --filter "${TORCHFITS_SWEEP_FILTER:-table_large_where|cutout_rice_100}" \
         --subject candidate=installed \
-        --subject "release=${TORCHFITS_SCORECARD_RELEASE:-torchfits==1.3.3}" \
+        --subject "release=${RELEASE_SPEC}" \
         ${extra[@]+"${extra[@]}"} \
         --run-id "${var}_${n}_r${r}" --output-dir "$out" || rc=1
       echo "${var}=${n} repeat=${r} after $(tr '\n' ' ' < /sys/fs/cgroup/cpu.stat 2>/dev/null)" >> "${out}/cpu_stat.log"
@@ -524,23 +526,44 @@ resolve_extra_subjects() {
     name="${item%%:*}"
     spec="${name}=${item#*:}"
     if [[ "${item#*:}" == git+*@* ]]; then
-      # git+URL@REF: a clean clone has no extern/cfitsio, so vendor it as
-      # the lane's own checkout does, then build the wheel.
-      local url="${item#*:git+}" src="${RUN_DIR}/_wheels/${name}-src"
-      ensure_cfitsio_build_deps || return 1
-      wheels="${RUN_DIR}/_wheels/${name}"
-      mkdir -p "$wheels"
-      # Lanes run in their own shells: a later lane reuses the wheel an
-      # earlier one built in this run.
-      ls "$wheels"/torchfits-*.whl >/dev/null 2>&1 || {
-        git clone --depth 1 --branch "${url##*@}" "${url%@*}" "$src" \
-          && (cd "$src" && bash extern/vendor.sh --cfitsio-version extern/VERSIONS.txt) \
-          && PREFIX="$BZIP2_PREFIX" "$ENV_PY" -m pip wheel --no-deps -w "$wheels" "$src"
-      } > "${LOG_DIR}/build-${name}.log" 2>&1 || { tail -20 "${LOG_DIR}/build-${name}.log"; return 1; }
-      spec="${name}=$(ls "$wheels"/torchfits-*.whl | head -1)"
+      spec="${name}=$(build_git_subject "$name" "${item#*:git+}")" || return 1
     fi
     EXTRA_SUBJECTS+=("$spec")
   done
+}
+
+# build_git_subject NAME URL@REF: print the path of a wheel of URL at REF,
+# built once per run. A clean clone has no extern/cfitsio, so it is vendored
+# as the lane's own checkout is. Lanes run in their own shells: a later lane
+# reuses the wheel an earlier one built in this run.
+build_git_subject() {
+  local name="$1" url="$2"
+  local src="${RUN_DIR}/_wheels/${name}-src" wheels="${RUN_DIR}/_wheels/${name}"
+  ensure_cfitsio_build_deps >&2 || return 1
+  mkdir -p "$wheels"
+  ls "$wheels"/torchfits-*.whl >/dev/null 2>&1 || {
+    git clone --depth 1 --branch "${url##*@}" "${url%@*}" "$src" \
+      && (cd "$src" && bash extern/vendor.sh --cfitsio-version extern/VERSIONS.txt) \
+      && PREFIX="$BZIP2_PREFIX" "$ENV_PY" -m pip wheel --no-deps -w "$wheels" "$src"
+  } > "${LOG_DIR}/build-${name}.log" 2>&1 || { tail -20 "${LOG_DIR}/build-${name}.log" >&2; return 1; }
+  ls "$wheels"/torchfits-*.whl | head -1
+}
+
+# RELEASE_SPEC: TORCHFITS_SCORECARD_RELEASE as the lanes install it. A
+# git+URL@REF release (no '=' for the platform to drop) is built here like a
+# git+ extra subject, so a source-built candidate is compared with a release
+# built by the same compiler in the same session. A PyPI wheel is not
+# like-for-like there: on one CANFAR node the 1.4.0 wheel ran about 7 %
+# faster than both source builds on every case, single system calls
+# included (probe-cutout, 2026-12-12).
+RELEASE_SPEC=""
+resolve_release() {
+  [[ -z "$RELEASE_SPEC" ]] || return 0
+  local spec="${TORCHFITS_SCORECARD_RELEASE:-torchfits==1.3.3}"
+  if [[ "$spec" == git+*@* ]]; then
+    spec="$(build_git_subject release "${spec#git+}")" || return 1
+  fi
+  RELEASE_SPEC="$spec"
 }
 
 # A subject venv sees this environment's site-packages: a wheel of the same
@@ -566,9 +589,10 @@ lane_probe_where() { probe_lane where; }
 lane_probe_keep() { probe_lane keep; }
 probe_lane() {
   local suite="$1" n r py spec rc=0 out="${RUN_DIR}/probe-$1"
-  local specs=("release=${TORCHFITS_SCORECARD_RELEASE:-torchfits==1.3.3}")
-  local pythons=("$ENV_PY") labels=(candidate)
+  local specs pythons=("$ENV_PY") labels=(candidate)
   mkdir -p "$out"
+  resolve_release || return 1
+  specs=("release=${RELEASE_SPEC}")
   grep -m1 "model name" /proc/cpuinfo > "${out}/cpu.txt" 2>/dev/null || true
   resolve_extra_subjects || return 1
   for spec in ${EXTRA_SUBJECTS[@]+"${EXTRA_SUBJECTS[@]}"}; do specs+=("$spec"); done
@@ -607,6 +631,7 @@ lane_probe_numa() {
   local out="${RUN_DIR}/probe-numa" r node rc=0 d nodes=()
   mkdir -p "$out"
   command -v taskset >/dev/null || { echo "FAIL: no taskset"; return 1; }
+  resolve_release || return 1
   for d in /sys/devices/system/node/node[0-9]*; do [[ -d "$d" ]] && nodes+=("${d##*node}"); done
   { lscpu; grep -i allowed_list /proc/self/status
     for node in "${nodes[@]}"; do echo "node${node}: $(cat "/sys/devices/system/node/node${node}/cpulist")"; done
@@ -620,7 +645,7 @@ lane_probe_numa() {
         --filter "${TORCHFITS_SWEEP_FILTER:-table_large_read|table_large_projection}" \
         --fixtures-dir "${SCRATCH}/probe-numa-fixtures" \
         --subject candidate=installed \
-        --subject "release=${TORCHFITS_SCORECARD_RELEASE:-torchfits==1.3.3}" \
+        --subject "release=${RELEASE_SPEC}" \
         --run-id "node_${node}_r${r}" --output-dir "$out" || rc=1
     done
   done
@@ -785,8 +810,10 @@ lane_probe_table() {
 # the cgroup's cpu.stat around each run.
 lane_probe_solo() {
   local out="${RUN_DIR}/probe-solo" r who rc=0
-  local release="release=${TORCHFITS_SCORECARD_RELEASE:-torchfits==1.3.3}"
+  local release
   mkdir -p "$out" || return 1
+  resolve_release || return 1
+  release="release=${RELEASE_SPEC}"
   for ((r = 1; r <= ${TORCHFITS_SWEEP_REPEATS:-2}; r++)); do
     for who in candidate release both; do
       local subjects=(--subject candidate=installed)
@@ -821,8 +848,9 @@ lane_scorecard() {
     echo "FAIL: no session noise floor at ${SESSION_FLOOR}; run the noise-floor lane first"
     return 1
   fi
+  resolve_release || return 1
   "$ENV_PY" scripts/scorecard.py --profile full \
-    --release "${TORCHFITS_SCORECARD_RELEASE:-torchfits==1.3.3}" \
+    --release "${RELEASE_SPEC}" \
     --noise-floor "$SESSION_FLOOR" \
     --output-dir "${RUN_DIR}/scorecard" \
     --run-id "scorecard_$(uname -s | tr '[:upper:]' '[:lower:]')_$(uname -m)_${TORCHFITS_HARNESS_RUN_ID}"

@@ -296,6 +296,18 @@ def test_gate_suite_covers_every_domain_and_each_case_is_complete() -> None:
         assert c.fixture == "" or c.fixture in FIXTURES, c.case_id
 
 
+def test_scorecard_names_a_release_by_its_version() -> None:
+    """A pin, a wheel built from a release's source, or git+URL@vX: r<X>."""
+    sc = _load_scorecard()
+    assert sc._release_name("torchfits==1.4.0") == "r1.4.0"
+    whl = "/scratch/run/_wheels/release/torchfits-1.4.0-cp311-abi3-linux_x86_64.whl"
+    assert sc._release_name(whl) == "r1.4.0"
+    assert sc._release_name("git+https://github.com/astroai/torchfits@v1.4.0") == (
+        "r1.4.0"
+    )
+    assert sc._release_name("torchfits<1.4") == "release"
+
+
 def test_scorecard_scores_cases_comparators_releases_and_deficits(
     tmp_path: Path,
 ) -> None:
