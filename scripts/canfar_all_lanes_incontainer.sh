@@ -151,7 +151,7 @@ fi
 # and the image ships the zlib runtime without headers. Without a prefix the
 # configure fails and the oracle tests turn into silent skips, which is how a
 # lane can look green while proving nothing about pure CFITSIO.
-ensure_cfitsio_build_deps() {
+ensure_zlib() {
   local prefix
   for prefix in "${CONDA_PREFIX:-}" /usr/local /usr; do
     [[ -n "$prefix" && -f "${prefix}/include/zlib.h" ]] && {
@@ -174,11 +174,51 @@ ensure_cfitsio_build_deps() {
   echo "zlib: ${prefix}"
 }
 
+# bzip2 likewise: without bzlib.h and a position-independent libbz2.a the
+# vendored CFITSIO compiles the BZIP2_1 codec and .bz2 reads out, so a subject
+# built from source covers less than the wheels (built with bzip2-devel) and
+# the bzip2 tests skip. torchfits' CMake takes the prefix from ENV{PREFIX},
+# which is set on each source build below rather than exported (other builds
+# read PREFIX too). Not fatal: without it those tests skip.
+BZIP2_PREFIX=""
+ensure_bzip2() {
+  local prefix env_prefix
+  env_prefix="$(cd "$(dirname "$ENV_PY")/.." && pwd)"
+  for prefix in "$env_prefix" "${CONDA_PREFIX:-}" /usr/local /usr; do
+    [[ -n "$prefix" && -f "${prefix}/include/bzlib.h" ]] || continue
+    if [[ -e "${prefix}/lib/libbz2.a" || -e "${prefix}/lib64/libbz2.a" ]]; then
+      BZIP2_PREFIX="$prefix"
+      echo "bzip2: ${prefix}"
+      return 0
+    fi
+  done
+  prefix="${DATA_ROOT}/deps/bzip2"
+  if [[ ! -f "${prefix}/include/bzlib.h" ]]; then
+    local src="${DATA_ROOT}/deps/src"
+    mkdir -p "$src"
+    echo "--- building bzip2 1.0.8 into ${prefix}"
+    curl -fsSL https://sourceware.org/pub/bzip2/bzip2-1.0.8.tar.gz \
+      | tar -xz -C "$src" || return 1
+    # -fPIC: CMake links the archive into a shared library, and bzip2's own
+    # Makefile does not pass it (the link then fails on x86_64).
+    ( cd "${src}/bzip2-1.0.8" \
+        && make -j"$(nproc)" CFLAGS="-O2 -fPIC -D_FILE_OFFSET_BITS=64" >/dev/null \
+        && make install PREFIX="$prefix" >/dev/null ) || return 1
+  fi
+  BZIP2_PREFIX="$prefix"
+  echo "bzip2: ${prefix}"
+}
+
+ensure_cfitsio_build_deps() {
+  ensure_zlib || return 1
+  ensure_bzip2 || echo "WARN: no bzip2 for source builds; BZIP2_1 and .bz2 are compiled out"
+}
+
 echo "subject spec: ${WHEEL_SPEC}"
 case "$WHEEL_SPEC" in
   git+* | *.tar.gz | */) ensure_cfitsio_build_deps || { echo "FAIL: zlib for the source build"; exit 1; } ;;
 esac
-"$ENV_PY" -m pip install -q --no-cache-dir --no-deps "$WHEEL_SPEC" \
+PREFIX="$BZIP2_PREFIX" "$ENV_PY" -m pip install -q --no-cache-dir --no-deps "$WHEEL_SPEC" \
   > "${LOG_DIR}/subject.log" 2>&1 || {
   tail -20 "${LOG_DIR}/subject.log"
   echo "FAIL: subject install ${WHEEL_SPEC}"
@@ -186,8 +226,9 @@ esac
 }
 "$ENV_PY" - <<'PY'
 import torch, torchfits
+import torchfits._C as _C
 print("subject:", torchfits.__version__, "torch", torch.__version__,
-      "cuda", torch.cuda.is_available())
+      "cuda", torch.cuda.is_available(), "bzip2", getattr(_C, "HAS_BZIP2", None))
 PY
 
 # A torchfits checkout is needed by three things that deliberately live outside
@@ -494,7 +535,7 @@ resolve_extra_subjects() {
       ls "$wheels"/torchfits-*.whl >/dev/null 2>&1 || {
         git clone --depth 1 --branch "${url##*@}" "${url%@*}" "$src" \
           && (cd "$src" && bash extern/vendor.sh --cfitsio-version extern/VERSIONS.txt) \
-          && "$ENV_PY" -m pip wheel --no-deps -w "$wheels" "$src"
+          && PREFIX="$BZIP2_PREFIX" "$ENV_PY" -m pip wheel --no-deps -w "$wheels" "$src"
       } > "${LOG_DIR}/build-${name}.log" 2>&1 || { tail -20 "${LOG_DIR}/build-${name}.log"; return 1; }
       spec="${name}=$(ls "$wheels"/torchfits-*.whl | head -1)"
     fi
