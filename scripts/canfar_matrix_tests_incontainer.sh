@@ -221,7 +221,10 @@ fi
 
 if [[ "${SUITE}" == "harness" || "${SUITE}" == "both" ]]; then
   echo "--- pytest: harness tests/"
-  uv pip install -q fitsio astropy polars psutil
+  # The harness's test modules (pyproject [test], unpinned so the subject's
+  # own dependencies stay as torchfits resolved them) and polars for its
+  # comparator. The conda-forge binaries (fpack, fitsverify) are pixi-only.
+  uv pip install -q fitsio astropy pandas polars psutil
   if ! python -m pytest "${REPO_ROOT}/tests" -q -rs -m "not performance" \
       -p no:cacheprovider > "${WORK}/pytest-harness.log" 2>&1; then
     STATUS=1
