@@ -471,9 +471,11 @@ def _fetch_one(kind: str, name: str) -> dict[str, Factory]:
 
     def raw(arm: str, how: Callable[[Source, str, Path], None]) -> Factory:
         def factory(_d: Path, t: Path) -> Call:
-            tools.require(arm)
+            # The lane's environment first: without it no arm runs, whatever
+            # tools this host has.
             src = Source(kind)
             rel = entry(name)["path"]
+            tools.require(arm)
             (dest,) = _dirs(t, "dest")
             out = dest / Path(rel).name
             return Call(
@@ -677,8 +679,8 @@ def _image_warm(kind: str, name: str, *, op: str) -> dict[str, Factory]:
 
     def local(arm: str) -> Factory:
         def factory(_d: Path, t: Path) -> Call:
-            tools.require(arm)
             src = Source(kind)
+            tools.require(arm)
             tools.require(_raw_arm(src))
             e = entry(name)
             hdu = int(e["hdu"])
@@ -870,9 +872,9 @@ def _fetch_many(kind: str) -> dict[str, Factory]:
 
     def raw(arm: str, how: Callable[[Source, list[str], Path], None]) -> Factory:
         def factory(_d: Path, t: Path) -> Call:
-            tools.require(arm)
             src = Source(kind)
             rels = _small_rels()
+            tools.require(arm)
             (dest,) = _dirs(t, "dest")
             return Call(
                 lambda: how(src, rels, dest),
