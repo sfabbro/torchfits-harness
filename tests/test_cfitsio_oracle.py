@@ -139,6 +139,17 @@ def test_table_columns_match_pure_cfitsio(oracle: Path, tmp_path: Path) -> None:
         np.testing.assert_allclose(got, expected, rtol=1e-6, atol=1e-6, err_msg=name)
 
 
+def _oracle_image_shape(header: list[str]) -> tuple[int, ...]:
+    """The array shape of an oracle ``image`` read. Its first line lists the
+    window's rows and columns, then every further axis in FITS order (the
+    oracle reads all of their planes), and the values run x fastest."""
+    words = header[0].split()
+    rows, cols, *planes = (
+        int(w) for w in words[words.index("shape") + 1 : words.index("anynull")]
+    )
+    return (*reversed(planes), rows, cols)
+
+
 def _present_image_sources() -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for source in corpus.sources(tier="full"):
@@ -178,10 +189,13 @@ def test_real_corpus_image_matches_pure_cfitsio(
             oracle, "image", str(path), str(index), str(x0), str(y0), str(nx), str(ny)
         )
         got = torchfits.read_subset(str(path), index, x0, y0, x0 + nx, y0 + ny).numpy()
-        assert got.shape == (ny, nx), (header, got.shape)
+        # A cube (WFPC2's four chips) reads every plane of the window.
+        shape = _oracle_image_shape(header)
+        assert shape[-2:] == (ny, nx), header
+        assert got.shape == shape, (header, got.shape)
         np.testing.assert_allclose(
             got.astype(np.float64),
-            expected.reshape(ny, nx),
+            expected.reshape(shape),
             rtol=1e-6,
             atol=1e-6,
             equal_nan=True,
