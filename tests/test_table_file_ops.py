@@ -1,6 +1,5 @@
 import os
 import tempfile
-from pathlib import Path
 
 import numpy as np
 import pytest
@@ -538,40 +537,32 @@ def test_replace_column_preserves_metadata_contract():
 
 
 @pytest.mark.parametrize(
-    "dtype,signed_name",
+    "dtype,tform,tzero",
     [
-        (np.uint16, "int16"),
-        (np.uint32, "int32"),
-        (np.uint64, "int64"),
+        (np.uint16, "I", 2**15),
+        (np.uint32, "J", 2**31),
+        (np.uint64, "K", 2**63),
     ],
 )
-def test_infer_fits_scalar_code_unsigned_dtype_raises_helpful_type_error(
-    dtype, signed_name
-):
-    """uint16/32/64 have no native FITS TFORM; the error should say why and
-
-    point at a fix (cast to signed, or use the BZERO unsigned write path)
-    instead of the opaque "Cannot infer FITS TFORM" message. Exercised through
-    the public ``insert_column``, whose format inference raises it.
-
-    Since torchfits 1.3.2 (7537af7) a *scalar* unsigned column infers the
-    TZERO convention instead (see the test below), so the error is reached
-    through the remaining inference route without an offset layout: a
-    variable-length-array column of unsigned items.
-    """
+def test_insert_column_writes_unsigned_vla_cells_with_their_offset(dtype, tform, tzero):
+    """uint16/32/64 have no native FITS TFORM. torchfits 1.4.0 refused
+    variable-length cells of them with a TypeError; since 1.4.1 insert_column
+    writes them as ``1P<signed code>`` with TZERO = 2**(bits-1), the layout a
+    scalar unsigned column gets (see the test below), and they read back in
+    their own dtype. (astropy is no oracle here: it does not apply TZERO to
+    every variable-length cell, so it reads these codes as [[0, -1], [0]].)"""
+    cells = [[0, int(np.iinfo(dtype).max)], [tzero]]
     path = tempfile.NamedTemporaryFile(suffix=".fits", delete=False)
     path.close()
     try:
         torchfits.table.write(path.name, {"A": np.arange(2, dtype=np.int32)}, overwrite=True)
-        before = Path(path.name).read_bytes()
-        vla = [np.array([1, 2], dtype=dtype), np.array([3], dtype=dtype)]
-        with pytest.raises(TypeError) as excinfo:
-            torchfits.table.insert_column(path.name, "U", vla)
-        message = str(excinfo.value)
-        assert "unsigned" in message.lower()
-        assert signed_name in message
-        assert "BZERO" in message
-        assert Path(path.name).read_bytes() == before
+        torchfits.table.insert_column(path.name, "U", [np.array(c, dtype=dtype) for c in cells])
+        header = torchfits.read_header(path.name, 1)
+        assert str(header["TFORM2"]).startswith(f"1P{tform}")
+        assert int(header["TZERO2"]) == tzero
+        got = torchfits.read(path.name, hdu=1)["U"]
+        assert [c.dtype for c in got] == [getattr(torch, np.dtype(dtype).name)] * 2
+        assert [c.tolist() for c in got] == cells
     finally:
         os.unlink(path.name)
 
