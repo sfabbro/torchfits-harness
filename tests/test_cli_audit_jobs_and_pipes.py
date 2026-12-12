@@ -121,17 +121,34 @@ def test_explicit_serial_file_jobs_honours_jobs_flag(tmp_path):
     assert threads == [2], f"-J 1 with -j 2 discarded, ran with {threads}"
 
 
-def test_default_jobs_resolves_to_cpu_count_in_serial_run(tmp_path):
-    """-j 0 means "all CPU cores"; the serial path must not pin it to 1."""
+def _usable_cpus() -> int:
+    """CPUs this process may use: the host's, bounded by the affinity mask and
+    the cgroup CPU quota (rounded up). A CANFAR session sees all 192 CPUs of
+    its node through os.cpu_count() but may run on 4."""
+    import math
     import os
 
+    cpus = os.cpu_count() or 1
+    if hasattr(os, "sched_getaffinity"):
+        cpus = min(cpus, len(os.sched_getaffinity(0)) or cpus)
+    try:
+        quota, period = Path("/sys/fs/cgroup/cpu.max").read_text().split()[:2]
+        if quota != "max":
+            cpus = min(cpus, math.ceil(int(quota) / int(period)))
+    except (OSError, ValueError):
+        pass
+    return max(1, cpus)
+
+
+def test_default_jobs_resolves_to_usable_cpus_in_serial_run(tmp_path):
+    """-j 0 means "all usable CPU cores"; the serial path must not pin it to 1."""
     src = _image(tmp_path / "in.fits")
     out = tmp_path / "out.fits"
     rc, threads = _thread_probe(
         "transform", "--name", "ArcsinhStretch", "-j", "0", src, str(out)
     )
     assert rc == 0
-    assert threads == [max(1, os.cpu_count() or 1)], f"-j 0 resolved to {threads}"
+    assert threads == [_usable_cpus()], f"-j 0 resolved to {threads}"
 
 
 def test_fan_out_still_caps_each_worker_to_one_thread(tmp_path):
