@@ -22,6 +22,7 @@ file for; marked ``"synthetic": true``). None of them touches the network.
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import re
 import sys
@@ -48,6 +49,33 @@ from benchmarks.corpus import (  # noqa: E402
 
 USER_AGENT = "torchfits-harness-corpus/1.0"
 CHUNK = 1 << 20
+# A GET that fails for a passing reason (a TLS handshake or a read that timed
+# out, a dropped connection, a 408/429/5xx answer) is tried again after each
+# pause; the ``.part`` file resumes the transfer. One timed-out handshake
+# failed a whole CANFAR corpus lane. A lasting failure (404, an unknown
+# host, a refused connection) is not retried, so an offline run stays quick.
+RETRY_PAUSES = (5.0, 20.0, 60.0)
+_TRANSIENT_HTTP = frozenset({408, 425, 429, 500, 502, 503, 504})
+_sleep = time.sleep
+
+
+def _transient(exc: BaseException) -> bool:
+    """Whether a failed GET may succeed if tried again."""
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code in _TRANSIENT_HTTP
+    reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+    if isinstance(reason, str):
+        return "timed out" in reason
+    return isinstance(
+        reason,
+        (
+            TimeoutError,
+            ConnectionResetError,
+            ConnectionAbortedError,
+            BrokenPipeError,
+            http.client.HTTPException,
+        ),
+    )
 
 
 def _human(n: float) -> str:
@@ -175,7 +203,15 @@ def _fetch(source: dict[str, Any], *, verify_only: bool) -> tuple[bool, str]:
     sys.stderr.write(f"  GET {source['url']}\n")
     if dest.is_file():
         dest.unlink()  # failed its hash above; never leave it looking fetched
-    _download(source["url"], dest, expected=expected, sha256=source.get("sha256"))
+    for pause in (*RETRY_PAUSES, None):
+        try:
+            _download(source["url"], dest, expected=expected, sha256=source.get("sha256"))
+            break
+        except Exception as exc:
+            if pause is None or not _transient(exc):
+                raise
+            sys.stderr.write(f"\n  {type(exc).__name__}: {exc}; retrying in {pause:.0f} s\n")
+            _sleep(pause)
     return True, f"downloaded ({_human(dest.stat().st_size)})"
 
 

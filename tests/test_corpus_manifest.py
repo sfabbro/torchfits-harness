@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import re
+import socket
 import sys
+import urllib.error
+import urllib.request
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -198,3 +203,93 @@ def test_corrupt_download_is_neither_kept_nor_recorded(
     assert not dest.exists()
     assert not dest.with_name("fake.fits.part").exists()
     assert json.loads(manifest_path.read_text())["sources"][0]["sha256"] == "0" * 64
+
+
+def _served_source(tmp_path: Path) -> tuple[dict[str, Any], bytes]:
+    body = b"SIMPLE  =                    T" + b" " * 50
+    served = tmp_path / "served.fits"
+    served.write_bytes(body)
+    source = {
+        "id": "flaky_source",
+        "kind": "https",
+        "tier": "ci",
+        "family": "image",
+        "archive": "test",
+        "filename": "flaky.fits",
+        "url": served.as_uri(),
+        "bytes": len(body),
+    }
+    return source, body
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        urllib.error.URLError(
+            TimeoutError("_ssl.c:1018: The handshake operation timed out")
+        ),
+        ConnectionResetError("Connection reset by peer"),
+        http.client.IncompleteRead(b"", 10),
+        urllib.error.HTTPError("https://x", 503, "Service Unavailable", None, None),  # type: ignore[arg-type]
+    ],
+    ids=["handshake-timeout", "reset", "short-body", "http-503"],
+)
+def test_a_transient_network_failure_is_retried(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, failure: Exception
+) -> None:
+    """A TLS handshake that timed out once failed a whole CANFAR corpus lane."""
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import fetch_corpus
+
+    source, body = _served_source(tmp_path)
+    monkeypatch.setenv("TORCHFITS_CORPUS_DIR", str(tmp_path / "corpus"))
+    monkeypatch.setattr(fetch_corpus, "sources", lambda tier: [dict(source)])
+    real_urlopen = urllib.request.urlopen
+    calls: list[str] = []
+
+    def flaky_urlopen(request: Any, timeout: float) -> Any:
+        calls.append(request.full_url)
+        if len(calls) == 1:
+            raise failure
+        return real_urlopen(request, timeout=timeout)
+
+    pauses: list[float] = []
+    monkeypatch.setattr(fetch_corpus.urllib.request, "urlopen", flaky_urlopen)
+    monkeypatch.setattr(fetch_corpus, "_sleep", pauses.append, raising=False)
+
+    assert fetch_corpus.main([]) == 0
+    assert (tmp_path / "corpus" / "flaky_source" / "flaky.fits").read_bytes() == body
+    assert len(calls) == 2 and len(pauses) == 1
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        urllib.error.HTTPError("https://x", 404, "Not Found", None, None),  # type: ignore[arg-type]
+        urllib.error.URLError(socket.gaierror(-2, "Name or service not known")),
+    ],
+    ids=["http-404", "dns"],
+)
+def test_a_lasting_failure_is_not_retried(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, failure: Exception
+) -> None:
+    """A missing file or an unknown host fails at once: retrying only delays an
+    offline run."""
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import fetch_corpus
+
+    source, _ = _served_source(tmp_path)
+    monkeypatch.setenv("TORCHFITS_CORPUS_DIR", str(tmp_path / "corpus"))
+    monkeypatch.setattr(fetch_corpus, "sources", lambda tier: [dict(source)])
+    calls: list[str] = []
+
+    def failing_urlopen(request: Any, timeout: float) -> Any:
+        calls.append(request.full_url)
+        raise failure
+
+    pauses: list[float] = []
+    monkeypatch.setattr(fetch_corpus.urllib.request, "urlopen", failing_urlopen)
+    monkeypatch.setattr(fetch_corpus, "_sleep", pauses.append, raising=False)
+
+    assert fetch_corpus.main([]) == 1
+    assert len(calls) == 1 and pauses == []
