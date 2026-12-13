@@ -1,0 +1,77 @@
+{
+  "run_id": "scorecard_linux_x86_64_bench_rc1c-bench-b_20261213_050021",
+  "suite": "standard",
+  "settings": {
+    "suite": "standard",
+    "filter": "",
+    "subject": [
+      "candidate=installed",
+      "r1.4.0=/scratch/torchfits-harness/bench_rc1c-bench-b_20261213_050021/_wheels/release/torchfits-1.4.0-cp312-abi3-linux_x86_64.whl"
+    ],
+    "peers": true,
+    "ci_target": 0.02,
+    "case_budget": 8.0,
+    "total_budget": 0.0,
+    "min_rounds": 8,
+    "max_rounds": 400,
+    "max_samples": 4000,
+    "batch_s": 0.01,
+    "max_batch": 200,
+    "warmup": 2,
+    "threads": 0,
+    "run_id": "scorecard_linux_x86_64_bench_rc1c-bench-b_20261213_050021",
+    "output_dir": "/scratch/torchfits-harness/bench_rc1c-bench-b_20261213_050021/scorecard",
+    "fixtures_dir": null,
+    "subjects_dir": null
+  },
+  "subjects": {
+    "candidate": {
+      "spec": "installed",
+      "source": "this env",
+      "python": "3.13.18",
+      "executable": "/scratch/tf-bench-rc1c-bench-b/torchfits-harness/.pixi/envs/default/bin/python",
+      "platform": "Linux-5.14.0-741.22.1.el9_9.x86_64-x86_64-with-glibc2.41",
+      "torchfits": "1.4.1rc1",
+      "torchfits_file": "/scratch/tf-bench-rc1c-bench-b/torchfits-harness/.pixi/envs/default/lib/python3.13/site-packages/torchfits/__init__.py",
+      "torch": "2.14.1",
+      "torch_threads": 8
+    },
+    "r1.4.0": {
+      "spec": "/scratch/torchfits-harness/bench_rc1c-bench-b_20261213_050021/_wheels/release/torchfits-1.4.0-cp312-abi3-linux_x86_64.whl",
+      "source": "/scratch/torchfits-harness/bench_rc1c-bench-b_20261213_050021/_wheels/release/torchfits-1.4.0-cp312-abi3-linux_x86_64.whl",
+      "sha256": "990fcb0ed46192ee5e44e4ef8b5742c58c9555a3e3418857a0a5bd926815c4ac",
+      "torch_requirement": "torch>=2.12",
+      "python": "3.13.18",
+      "executable": "/scratch/torchfits-harness/bench_rc1c-bench-b_20261213_050021/scorecard/_subjects/r1.4.0-990fcb0ed461/bin/python",
+      "platform": "Linux-5.14.0-741.22.1.el9_9.x86_64-x86_64-with-glibc2.41",
+      "torchfits": "1.4.0",
+      "torchfits_file": "/scratch/torchfits-harness/bench_rc1c-bench-b_20261213_050021/scorecard/_subjects/r1.4.0-990fcb0ed461/lib/python3.13/site-packages/torchfits/__init__.py",
+      "torch": "2.14.1",
+      "torch_threads": 8
+    }
+  },
+  "started": "2026-12-13T05:07:48+0000",
+  "comparators_unavailable": {
+    "STILTS": "not on conda-forge (checked `pixi search stilts`); the decision limits comparators to conda-forge/PyPI packages. The jar and openjdk are fetchable, so a later release can add it as an opt-in lane",
+    "nom.tam.fits": "Java, Maven-only; not on conda-forge or PyPI (outside the decision)",
+    "CCfits": "conda-forge has ccfits 2.6, but a C++ driver needs a compiler toolchain in this env and CCfits is not in the 1.4.0 decision; CFITSIO direct covers the C ceiling it would measure",
+    "EleFits": "not on conda-forge or PyPI",
+    "fitsio (Rust crate) / fitsrs": "crates.io only (needs cargo); not on conda-forge or PyPI",
+    "FITSIO.jl": "Julia package; outside the conda-forge/PyPI decision"
+  },
+  "peers": {
+    "python": "3.13.18",
+    "executable": "/scratch/tf-bench-rc1c-bench-b/torchfits-harness/.pixi/envs/default/bin/python",
+    "platform": "Linux-5.14.0-741.22.1.el9_9.x86_64-x86_64-with-glibc2.41",
+    "astropy": "8.0.3",
+    "torch": "2.14.1",
+    "torch_threads": 8,
+    "cfitsio": "4.06 (libcfitsio.so.4.6.4)",
+    "fitsio": "1.4.2",
+    "fitsverify": "CFITSIO 4.06 (libcfitsio.so.4.6.4)",
+    "fpack": "1.7.0 (Dec 2013) CFITSIO version 4.060",
+    "funpack": "1.7.0 (Dec 2013) CFITSIO version 4.060",
+    "imcopy": "CFITSIO 4.06 (libcfitsio.so.4.6.4)"
+  },
+  "elapsed_s": 272.3
+}
