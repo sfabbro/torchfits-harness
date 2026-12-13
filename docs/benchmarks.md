@@ -22,11 +22,13 @@
 > that was slower for every library
 > ([1.4.0 release scorecards](#release-scorecards)).
 >
-> **1.4.1rc1 against 1.4.0.** Two CANFAR sessions scored torchfits
-> `0904a90a`, so the candidate is reported as torchfits 1.4.1rc1 there. No
-> case is slower than 1.4.0 in both sessions. Locally, in interleaved
-> processes, the two releases are within 2% on the table reads and writes
-> those sessions flagged ([1.4.1rc1 scorecards](#release-scorecards-141)).
+> **1.4.1rc1 against 1.4.0.** Four CANFAR sessions scored torchfits
+> `0904a90a` and the release head `11f36bdc`, so the candidate is reported
+> as torchfits 1.4.1rc1 there. No case is slower than 1.4.0 in more than one
+> session; at `11f36bdc`, one case flags in one session (1.11x). Locally, in
+> interleaved processes, the two releases are within 2% on the table reads
+> and writes those sessions flagged
+> ([1.4.1rc1 scorecards](#release-scorecards-141)).
 
 The benchmarks compare FITS **tensor** I/O (IMAGE HDUs, 1D–4D) and FITS
 **table** I/O in torchfits with astropy, fitsio and CFITSIO, on CPU and GPU.
@@ -302,13 +304,14 @@ both raise it.
 
 ### 1.4.1rc1 scorecards {#release-scorecards-141}
 
-`pixi run scorecard --profile full --release torchfits==1.4.0` in two CANFAR
+`pixi run scorecard --profile full --release torchfits==1.4.0` in four CANFAR
 sessions (8 CPUs each, on shared Xeon Platinum 8568Y+ nodes), 2026-12-13,
 through `scripts/canfar_all_lanes_incontainer.sh` with lanes
 `noise-floor,scorecard,probe-where`, so each session scored against the
-floor it measured first. Both ran torchfits `0904a90a`, 1.4.1rc1 before its
-last commits: CFITSIO error- and write-path fixes, `read_hdus` resolving
-`mmap` like `read`, and read-ahead windows for Lustre, CephFS and NFS. The
+floor it measured first. Sessions A and B ran torchfits `0904a90a`, 1.4.1rc1
+before its last commits: CFITSIO error- and write-path fixes, `read_hdus`
+resolving `mmap` like `read`, and read-ahead windows for Lustre, CephFS and
+NFS. Sessions C and D ran `11f36bdc`, the 1.4.1rc1 release head. The
 fixtures live on the session's `/scratch`, a node-local ext4 volume, where
 the windows do not engage. The 1.4.0 arm is the 1.4.0 wheel, built from its
 tag in the same session. Cells read as in the
@@ -318,46 +321,57 @@ tag in the same session. Cells read as in the
 |---|---|---|---|---|---|
 | A | [`scorecard_linux_x86_64_bench_rc1c-bench-a_20261213_043002`](assets/bench/scorecard_linux_x86_64_bench_rc1c-bench-a_20261213_043002/scorecard.md) | 23/2/0 (0.26) | 26/0/0 (0.11) | 19/6/0 (0.42) | 3 of 30 (1.01) |
 | B | [`scorecard_linux_x86_64_bench_rc1c-bench-b_20261213_050021`](assets/bench/scorecard_linux_x86_64_bench_rc1c-bench-b_20261213_050021/scorecard.md) | 24/1/0 (0.27) | 26/0/0 (0.11) | 20/4/1 (0.55) | 8 of 30 (1.09) |
+| C | [`scorecard_linux_x86_64_bench_rc1h-bench-a_20261213_071023`](assets/bench/scorecard_linux_x86_64_bench_rc1h-bench-a_20261213_071023/scorecard.md) | 22/3/0 (0.24) | 26/0/0 (0.10) | 21/4/0 (0.37) | 1 of 30 (0.98) |
+| D | [`scorecard_linux_x86_64_bench_rc1h-bench-b_20261213_071027`](assets/bench/scorecard_linux_x86_64_bench_rc1h-bench-b_20261213_071027/scorecard.md) | 22/3/0 (0.23) | 26/0/0 (0.10) | 23/2/0 (0.37) | 0 of 30 (1.00) |
 
-**No case is slower than 1.4.0 in both sessions.** The flags do not overlap:
+**No case is slower than 1.4.0 in more than one session.** The flags do not
+overlap:
 
 - A: `compressed_gzip2_int32`, `image_cube_float32`, `image_medium_uint8`.
 - B: `compressed_hcompress_int16`, `cutout_large_64`, `image_mef_ext5`,
   `loader_epoch_64`, `table_large_projection`, `table_large_read`,
   `table_large_where`, `table_small_projection`.
+- C: `table_large_rows` (1.11x).
+- D: none.
 
-- **The flags follow 1.4.0's worker, not the candidate.** Case by case, the
-  candidate's times hardly move between the sessions, while the 1.4.0 worker
-  lands in a fast or a slow mode for its whole life:
-  - `cutout_large_64`: the candidate took 99 and 100 µs, 1.4.0 took 99 and
-    71 µs;
-  - `image_mef_ext5`: 71 and 71 µs, against 72 and 52 µs;
-  - `table_small_projection`: 57 and 56 µs, against 60 and 41 µs.
-
-  A session flags a case when only the 1.4.0 worker got the fast mode: the
+- **Both installs run at one of two speeds per process.** Each case's
+  slowest time over its fastest, across the four sessions, has a median of
+  1.33 for the candidate and 1.31 for 1.4.0 (the 25 in-process cases). A
+  session flags a case when the two processes land in different modes: the
   per-process two-speed behaviour of
   [astroai/torchfits#295](https://github.com/astroai/torchfits/issues/295).
-- **`table_large_read`** is the one case where the candidate sat in the slow
-  band in both sessions: 2.2 and 3.0 ms, against 1.8 and 1.4 ms for 1.4.0.
-  Measured locally instead (4 idle CPUs, 15 rounds of interleaved processes),
-  1.4.1rc1 at `11f36bdc` reads it at 1.00x the time of the 1.4.0 wheel. The
-  same check gives these ratios:
+  Either install can get the fast mode:
+  - `cutout_large_64`: the candidate took 99, 100, 96 and 93 µs in A to D;
+    1.4.0 took 99, 71, 97 and 80 µs;
+  - `table_small_read`: the candidate took 90, 85, 85 and 67 µs; 1.4.0
+    took 83, 81, 82 and 83 µs.
+- **`table_large_read`** sat in the candidate's slow band in A and B: 2.2
+  and 3.0 ms, against 1.8 and 1.4 ms for 1.4.0. In C and D it is level:
+  1.63 and 1.54 ms, against 1.77 and 1.45 ms. Measured locally instead (4 idle
+  CPUs, 15 rounds of interleaved processes), 1.4.1rc1 at `11f36bdc` reads it
+  at 1.00x the time of the 1.4.0 wheel. The same check gives these ratios:
   - `table_small_read`: 1.02x. That is about 1 µs per call: nine more Python
     calls per read, from the path-classification fixes. The system calls are
     the same.
   - `image_write_float32`: 0.98x.
   - `compressed_write_gzip2_int16`: 0.94x.
-- **`where=` scan (`probe-where`).** No split of a filtered read is slower
-  than 1.4.0 in both sessions:
-  - the splits are `where MAG > 25` with and without mmap, the one-column read
-    it filters, and the A/B-style batches, with 1 and with the default pool
-    size;
-  - most ratios fall between 0.97 and 1.03. The largest, 1.26 and 1.33 for
-    the one-thread `where_mmap_reg` splits in A, are 1.00 in B;
+- **`where=` scan (`probe-where`).** The splits are `where MAG > 25` (a
+  float32 column) with and without mmap, the one-column read it filters,
+  and the A/B-style batches, with 1 and with the default pool size:
+  - A and B: no split is slower than 1.4.0 in both. Most ratios fall between
+    0.97 and 1.03. The largest, 1.26 and 1.33 for the one-thread
+    `where_mmap_reg` splits in A, are 1.00 in B;
+  - C and D: one split is slower than 1.4.0 in both, `where_mmap_reg` with
+    the default pool (1.25 and 1.13). It is the same call as `where_mmap`,
+    timed again after the harness imports its A/B case registry. The call
+    timed just before the import, `where_mmap`, is level in C and D (0.96
+    and 1.02), and the scan's float comparison is unchanged since 1.4.0. The
+    split's repeats fall in the same two bands for both installs, and in B
+    the same split went the other way (0.77);
   - the page faults per call are the same: 129 with mmap, 0 without.
 - **`image_write_float32` against CFITSIO direct** is a loss in B (1.13x)
-  and a tie in A. One of the four 1.4.0 CANFAR sessions also scored it a
-  loss (1.35x). The write goes to the session's `/scratch`.
+  and a tie in A, C and D. One of the four 1.4.0 CANFAR sessions also scored
+  it a loss (1.35x). The write goes to the session's `/scratch`.
 
 ### Disk to GPU
 
