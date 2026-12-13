@@ -13,6 +13,7 @@ suite exercises yet.
 
 from __future__ import annotations
 
+import subprocess
 import sys
 from pathlib import Path
 
@@ -259,6 +260,59 @@ def test_ivar_helpers_propagate_uncertainty() -> None:
     assert transforms.FITSTransform.scale_ivar(None, 2.0) is None
 
 
+def test_ivar_from_reads_each_uncertainty_kind() -> None:
+    """A variance that is not finite and positive becomes ivar 0, "no data"."""
+    ivar = torch.tensor([0.25, 4.0, 0.0])
+    assert transforms.ivar_from(ivar, "ivar") is ivar
+    stored = torch.tensor([4.0, 0.25, 0.0, -1.0, float("nan")])
+    torch.testing.assert_close(
+        transforms.ivar_from(stored, "variance"),
+        torch.tensor([0.25, 4.0, 0.0, 0.0, 0.0]),
+    )
+    torch.testing.assert_close(
+        transforms.ivar_from(torch.tensor([2.0, 0.5, 0.0, float("inf")]), "sigma"),
+        torch.tensor([0.25, 4.0, 0.0, 0.0]),
+    )
+    with pytest.raises(ValueError):
+        transforms.ivar_from(ivar, "stddev")
+
+    # Differentiable without NaN: the invalid pixel gets no gradient.
+    variance = torch.tensor([4.0, 0.0], requires_grad=True)
+    transforms.ivar_from(variance, "variance").sum().backward()
+    torch.testing.assert_close(variance.grad, torch.tensor([-1.0 / 16.0, 0.0]))
+
+
+def test_sigma_from_marks_no_information_as_inf() -> None:
+    """``torch.isfinite`` of the result is its validity mask."""
+    sigma = torch.tensor([2.0, 0.5])
+    assert transforms.sigma_from(sigma, "sigma") is sigma
+    from_variance = transforms.sigma_from(
+        torch.tensor([4.0, 0.25, 0.0, -1.0, float("nan")]), "variance"
+    )
+    inf = float("inf")
+    torch.testing.assert_close(from_variance, torch.tensor([2.0, 0.5, inf, inf, inf]))
+    from_ivar = transforms.sigma_from(torch.tensor([0.25, 4.0, 0.0]), "ivar")
+    torch.testing.assert_close(from_ivar, torch.tensor([2.0, 0.5, inf]))
+    # The same pixels are valid as mask_from_ivar finds in the ivar plane.
+    ivar = torch.tensor([0.25, 4.0, 0.0])
+    assert torch.equal(
+        torch.isfinite(transforms.sigma_from(ivar, "ivar")),
+        transforms.mask_from_ivar(ivar),
+    )
+    # Computed in the input dtype.
+    wide = torch.tensor([4.0], dtype=torch.float64)
+    assert transforms.sigma_from(wide, "variance").dtype == torch.float64
+    with pytest.raises(ValueError):
+        transforms.sigma_from(sigma, "stddev")
+
+    # A square root at 0 has an infinite slope; the result still differentiates
+    # to a finite gradient on the valid pixels and none on the invalid one.
+    variance = torch.tensor([4.0, 0.0], requires_grad=True)
+    out = transforms.sigma_from(variance, "variance")
+    out[torch.isfinite(out)].sum().backward()
+    torch.testing.assert_close(variance.grad, torch.tensor([0.25, 0.0]))
+
+
 def test_interquantile_scale_computes_its_own_scale() -> None:
     x = torch.arange(5.0)
     transform = transforms.InterquantileScale(q_low=0.0, q_high=1.0)
@@ -280,6 +334,60 @@ def test_payload_round_trips_between_container_forms() -> None:
     assert as_dict["meta"] == {"path": "x.fits"}
     with pytest.raises(TypeError):
         Payload.coerce({"ivar": ivar})
+
+
+# --------------------------------------------------------------------------
+# Native threads
+# --------------------------------------------------------------------------
+
+# Run in a child interpreter: a cap set here would stay for every later test
+# in this session, and in the DataLoader workers they fork.
+_THREAD_CAP_SCRIPT = """
+import sys
+
+import numpy as np
+import torch
+
+import torchfits
+
+path = sys.argv[1]
+pool = torchfits.get_num_threads()
+assert isinstance(pool, int) and pool >= 1, pool
+image = (np.arange(512 * 512, dtype=np.int32) % 1000).reshape(512, 512)
+torchfits.write(path, image, compress="RICE_1", overwrite=True)
+expected = torchfits.read(path, hdu=1)
+
+torchfits.set_num_threads(1)
+assert torchfits.get_num_threads() == 1
+assert torch.equal(torchfits.read(path, hdu=1), expected)
+
+# A cap cannot raise the pool above the size fixed at its first use.
+torchfits.set_num_threads(pool + 64)
+assert torchfits.get_num_threads() == pool
+
+for bad in (0, -1, 1.5, True, "2"):
+    try:
+        torchfits.set_num_threads(bad)
+    except ValueError:
+        continue
+    raise AssertionError(f"set_num_threads({bad!r}) was accepted")
+assert torchfits.get_num_threads() == pool
+assert torch.equal(expected, torch.from_numpy(image))
+print("ok")
+"""
+
+
+def test_set_num_threads_caps_the_native_pool(tmp_path) -> None:
+    """``torchfits.set_num_threads`` caps the pool ``get_num_threads`` reports;
+    a capped tile decode gives the same pixels."""
+    result = subprocess.run(
+        [sys.executable, "-c", _THREAD_CAP_SCRIPT, str(tmp_path / "rice.fits")],
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "ok"
 
 
 # --------------------------------------------------------------------------

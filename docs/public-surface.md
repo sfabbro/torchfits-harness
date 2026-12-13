@@ -7,7 +7,7 @@ installed wheel or a symbol appears in no test.
 
 | Namespace | Exercised | Total |
 |---|---:|---:|
-| `torchfits` | 57 | 57 |
+| `torchfits` | 59 | 59 |
 | `torchfits.Card` | 1 | 1 |
 | `torchfits.ColumnExistsError` | 1 | 1 |
 | `torchfits.FITSFormatError` | 1 | 1 |
@@ -21,12 +21,12 @@ installed wheel or a symbol appears in no test.
 | `torchfits.TensorHDU` | 7 | 7 |
 | `torchfits.UnknownColumnError` | 1 | 1 |
 | `torchfits.cache` | 7 | 7 |
-| `torchfits.data` | 29 | 29 |
+| `torchfits.data` | 30 | 30 |
 | `torchfits.hdu` | 100 | 100 |
 | `torchfits.image` | 12 | 12 |
 | `torchfits.staging` | 5 | 5 |
 | `torchfits.table` | 44 | 44 |
-| `torchfits.transforms` | 111 | 111 |
+| `torchfits.transforms` | 113 | 113 |
 | `torchfits.where` | 6 | 6 |
 
-**Total: 457 symbols, 0 unexercised.**
+**Total: 462 symbols, 0 unexercised.**

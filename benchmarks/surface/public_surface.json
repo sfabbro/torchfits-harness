@@ -598,6 +598,10 @@
       "kind": "function"
     },
     {
+      "path": "torchfits.get_num_threads",
+      "kind": "function"
+    },
+    {
       "path": "torchfits.hdu.Card",
       "kind": "class"
     },
@@ -1123,6 +1127,10 @@
     },
     {
       "path": "torchfits.replace_hdu",
+      "kind": "function"
+    },
+    {
+      "path": "torchfits.set_num_threads",
       "kind": "function"
     },
     {
@@ -1754,6 +1762,10 @@
       "kind": "function"
     },
     {
+      "path": "torchfits.transforms.ivar_from",
+      "kind": "function"
+    },
+    {
       "path": "torchfits.transforms.lupton_rgb",
       "kind": "function"
     },
@@ -1779,6 +1791,10 @@
     },
     {
       "path": "torchfits.transforms.safe_log",
+      "kind": "function"
+    },
+    {
+      "path": "torchfits.transforms.sigma_from",
       "kind": "function"
     },
     {
