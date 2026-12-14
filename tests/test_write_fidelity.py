@@ -933,7 +933,10 @@ def test_rejected_table_write_leaves_no_readable_table(tmp_path):
     ``test_dict_image_extra_keys_rejected_not_silently_dropped`` above.
     """
     path = tmp_path / "rejected_table.fits"
-    with pytest.raises(RuntimeError, match="bool or uint8"):
+    # torchfits 1.4.1 checks a value's kind against its format first:
+    # "Column 'FLAGS' holds numbers, which its FITS format '8X' cannot store
+    # (a bit (X) column takes booleans, or uint8 values one per bit)".
+    with pytest.raises(RuntimeError, match="takes booleans, or uint8"):
         torchfits.table.write(
             str(path),
             {
